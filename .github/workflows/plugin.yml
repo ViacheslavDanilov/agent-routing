@@ -14,20 +14,19 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
+        # 3.9 is the oldest the plugin supports: the python3 that macOS ships.
         python: ["3.9", "3.14"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v6
       - name: Unit tests
         working-directory: plugins/quota-routing
-        run: python -I -W error::ResourceWarning -m unittest discover -s tests -v
+        run: uv run --no-project --python ${{ matrix.python }} python -I -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Lint
-        run: pipx run ruff check plugins/quota-routing --select E,F,W,B --line-length 120
+        run: uvx ruff check plugins/quota-routing --select E,F,W,B --line-length 120
       - name: JSON manifests parse
         run: |
           for f in .claude-plugin/marketplace.json plugins/quota-routing/.claude-plugin/plugin.json \
                    plugins/quota-routing/hooks/hooks.json templates/settings.json; do
-            python -m json.tool "$f" > /dev/null
+            uv run --no-project python -m json.tool "$f" > /dev/null
           done
