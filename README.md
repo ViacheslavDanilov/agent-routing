@@ -10,6 +10,8 @@ The kit gives you:
 - A hand-off protocol (`BRIEF.md` and `STATUS.md`) so a quota limit or an account switch loses
   nothing.
 - Instructions written for an agent that adapts all of this to a new project.
+- A plugin, `quota-routing`, that reads the live quota of the Claude, Codex and Antigravity plans,
+  tells the session which worker to use now, and runs Codex or Antigravity jobs headless.
 
 Work is routed by what it is, never by a guess at how hard it is. The role table, the rules and
 the working model (one session, one task) are in `ROUTING.md`.
@@ -28,6 +30,19 @@ Read <kit-dir>/ADOPT.md and adapt the routing to this project
 
 The agent inspects the project, shows an adapted table, and waits for your confirmation before it
 writes anything. It never changes your global settings.
+
+## Install the plugin once
+
+The `quota-routing` plugin is installed once in your Claude Code profile and then works in every
+repository, with or without the kit:
+
+```text
+/plugin marketplace add ViacheslavDanilov/agent-routing
+/plugin install quota-routing@agent-routing
+```
+
+Do not enable it in a project's `.claude/settings.json`: in a shared repository its hook would
+run for every collaborator. The statusline step is in `plugins/quota-routing/README.md`.
 
 ## Flow
 
@@ -92,6 +107,8 @@ sequenceDiagram
 | `templates/agents/*.md`            | Planner, crafter, reviewer and runner with placeholders           |
 | `GITHUB-SETTINGS.md`               | GitHub repository standard (merging, protection, Actions, labels) |
 | `scripts/apply-github-standard.sh` | Applies that standard to one repository                           |
+| `plugins/quota-routing/`           | Quota-aware routing plugin; see its `README.md`                   |
+| `.claude-plugin/marketplace.json`  | Lets Claude Code install the plugin from this repository          |
 
 ## Worked example
 

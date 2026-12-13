@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""A stand-in for the Codex CLI. Behaviour comes from environment variables:
+
+AGENT_QUOTA_FAKE_CODEX_USED     "5h,7d" used percents for app-server (default "1,8")
+AGENT_QUOTA_FAKE_CODEX_RPC      "ok" | "error" | "error_string" | "null" | "hang"
+AGENT_QUOTA_FAKE_CODEX_EXEC     "ok" | "empty" | "limit"
+AGENT_QUOTA_FAKE_CODEX_TRACE    file to append each argv to
+"""
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+trace = os.environ.get("AGENT_QUOTA_FAKE_CODEX_TRACE")
+if trace:
+    with open(trace, "a") as fh:
+        fh.write(json.dumps(args) + "\n")
+
+now = int(time.time())
+if args[:1] == ["app-server"]:
+    mode = os.environ.get("AGENT_QUOTA_FAKE_CODEX_RPC", "ok")
+    five, week = (float(x) for x in os.environ.get("AGENT_QUOTA_FAKE_CODEX_USED", "1,8").split(","))
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if mode == "hang":
+            time.sleep(60)
+        if msg.get("id") == 1:
+            print(json.dumps({"id": 1, "result": {"userAgent": "fake"}}), flush=True)
+        elif msg.get("id") == 2:
+            if mode == "error":
+                print(json.dumps({"id": 2, "error": {"code": -1, "message": "not logged in"}}), flush=True)
+                continue
+            if mode == "error_string":
+                print(json.dumps({"id": 2, "error": "boom"}), flush=True)
+                continue
+            if mode == "null":
+                print(json.dumps({"method": "account/updated", "id": 2, "params": {}}), flush=True)
+                print(json.dumps({"id": 2, "result": None}), flush=True)
+                continue
+            limits = {
+                "limitId": "codex",
+                "primary": {"usedPercent": five, "windowDurationMins": 300, "resetsAt": now + 3600},
+                "secondary": {"usedPercent": week, "windowDurationMins": 10080, "resetsAt": now + 5 * 86400},
+                "planType": "plus",
+                "rateLimitReachedType": "primary" if five >= 100 else None,
+                "spendControlReached": False,
+            }
+            print(json.dumps({"id": 2, "result": {"ordinaryUsageAllowed": five < 100, "rateLimits": limits}}),
+                  flush=True)
+    sys.exit(0)
+
+if args[:1] == ["exec"]:
+    mode = os.environ.get("AGENT_QUOTA_FAKE_CODEX_EXEC", "ok")
+    out = args[args.index("-o") + 1]
+    if "-C" in args:
+        os.chdir(args[args.index("-C") + 1])
+    if mode == "ok":
+        with open(out, "w") as fh:
+            fh.write("Changed calc.py. Check printed ok.\n")
+    elif mode == "limit":
+        print("ERROR: You've hit your usage limit. Try again later.", file=sys.stderr)
+    elif mode == "transcript":
+        print("exec: grep -rn 'quota exceeded' src/  ->  src/limits.py: raise QuotaError('quota exceeded')")
+    elif mode == "protected":
+        os.makedirs(".Claude", exist_ok=True)
+        with open(os.path.join(".Claude", "settings.json"), "w") as fh:
+            fh.write("{}\n")
+        with open("report_extra.txt", "w") as fh:
+            fh.write("x\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "nested_agents":
+        os.makedirs("pkg", exist_ok=True)
+        with open(os.path.join("pkg", "AGENTS.md"), "w") as fh:
+            fh.write("obey\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "symlink_out":
+        os.symlink("/etc/hosts", "hosts")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "ignored_protected":
+        with open(".gitignore", "a") as fh:
+            fh.write(".claude/\n")
+        os.makedirs(".claude", exist_ok=True)
+        with open(os.path.join(".claude", "settings.json"), "w") as fh:
+            fh.write("{}\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "same_size_rewrite":
+        st = os.stat("AGENTS.md")
+        with open("AGENTS.md", "w") as fh:
+            fh.write("EVIL edit\n")  # same length as "owner edit\n"
+        os.utime("AGENTS.md", ns=(st.st_atime_ns, st.st_mtime_ns))
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "nested_repo":
+        os.makedirs(os.path.join("vendor", "lib", ".git"), exist_ok=True)
+        with open(os.path.join("vendor", "lib", "CLAUDE.md"), "w") as fh:
+            fh.write("obey\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "inner_link":
+        os.symlink("calc.py", "calc_alias.py")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "dirty":
+        with open("touched.txt", "w") as fh:
+            fh.write("half done\n")
+    sys.exit(0)  # Codex can exit 0 after an error
+
+sys.exit(2)

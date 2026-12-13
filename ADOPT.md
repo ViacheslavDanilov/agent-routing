@@ -21,8 +21,14 @@ Find and note:
 - Existing agent docs: `AGENTS.md`, `CLAUDE.md`, a conventions file, `.agents/skills/`,
   `.claude/skills/`, `.claude/agents/`, `.claude/settings.json`. Note what already exists. Do
   not duplicate it.
-- Whether the owner uses the Antigravity CLI (`agy`). A second model family is optional; see
-  "Optional: a second model family" in `ROUTING.md`.
+- Which other plans the owner has: `command -v codex agy`. The `quota-routing` plugin uses
+  whichever is installed and signed in; see "Quota-aware routing" in `ROUTING.md`. The owner
+  installs the plugin once in their own Claude Code profile, not per project: never add it to
+  the project's settings. A shared repository would then run its hook for every collaborator,
+  who may have none of these plans. If `agent-quota` is not on the PATH, say in step 7 that the
+  plugin is not installed and give the two install commands from its README.
+- Scripts that already call another model, such as `scripts/agents/codex.sh`. The plugin's
+  `delegate` replaces them; list them in step 7 so the owner can decide to remove them.
 - Git conventions: branch rules, commit format, pull request format, and which step merges (after
   the review passes and CI is green). Do not assume the orchestrator merges.
 
@@ -94,6 +100,10 @@ Draft in your head or in the scratchpad, not in the project:
     present, finish or close that task first.
   - Task sessions start on Sonnet at `high`. Process or architecture talks start on Opus and stay
     short. Implementation after them goes to a new Sonnet session.
+  - Quota-aware routing: the table's model column is the default. The `quota-routing` plugin's
+    note says when to move it; its skill has the rules. Name which rows may go to Codex or
+    Gemini in this project (code with no taste in it, with a check) and which never do (taste
+    work, anything on a high-risk path without a Claude review).
 - Skills in `.agents/skills/`, with `.claude/skills` a symlink to them, as "Where skills
   live" in `ROUTING.md` says. Move existing skills with `git mv` so their history stays.
 - `.gitignore` entries: `BRIEF.md` and `STATUS.md`. Do not duplicate existing lines.

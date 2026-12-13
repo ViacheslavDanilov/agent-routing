@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""A stand-in for the Antigravity CLI. Behaviour comes from environment variables:
+
+AGENT_QUOTA_FAKE_AGY_USED    "gemini5h,gemini7d,claude5h,claude7d" used percents (default "3,2,9,4")
+AGENT_QUOTA_FAKE_AGY_USAGE   "ok" | "fail"
+AGENT_QUOTA_FAKE_AGY_RUN     "ok" | "denied" | "empty" | "quota" | "hard_deny"
+AGENT_QUOTA_FAKE_AGY_PROMPT  file to write the prompt (read from stdin) to
+AGENT_QUOTA_FAKE_AGY_TRACE   file to append each argv to
+"""
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+trace = os.environ.get("AGENT_QUOTA_FAKE_AGY_TRACE")
+if trace:
+    with open(trace, "a") as fh:
+        fh.write(json.dumps(args) + "\n")
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+now = int(time.time())
+if args[:1] == ["usage"]:
+    if os.environ.get("AGENT_QUOTA_FAKE_AGY_USAGE", "ok") == "fail":
+        print("error: not signed in", file=sys.stderr)
+        sys.exit(1)
+    g5, g7, c5, c7 = (float(x) for x in os.environ.get("AGENT_QUOTA_FAKE_AGY_USED", "3,2,9,4").split(","))
+
+    def bucket(kind, used, reset):
+        return {"window": kind, "remaining_fraction": 1 - used / 100, "reset_time": iso(reset)}
+
+    groups = [
+        {"name": "Gemini Models", "buckets": [bucket("weekly", g7, now + 6 * 86400), bucket("5h", g5, now + 7200)]},
+        {"name": "Claude and GPT models",
+         "buckets": [bucket("weekly", c7, now + 6 * 86400), bucket("5h", c5, now + 7200)]},
+    ]
+    print(json.dumps({"status": "SUCCESS", "response": "", "command": {"name": "usage", "data": {"groups": groups}}}))
+    sys.exit(0)
+
+if "--output-format" in args:
+    mode = os.environ.get("AGENT_QUOTA_FAKE_AGY_RUN", "ok")
+    prompt = args[args.index("-p") + 1] if "-p" in args else sys.stdin.read()
+    dump = os.environ.get("AGENT_QUOTA_FAKE_AGY_PROMPT")
+    if dump:
+        with open(dump, "w") as fh:
+            fh.write(prompt)
+    base = {"status": "SUCCESS", "usage": {"total_tokens": 1234}, "denied_actions": None}
+    if mode == "ok":
+        base["response"] = f"Done. Prompt had {len(prompt)} chars."
+    elif mode == "denied":
+        base["response"] = ""
+        base["denied_actions"] = [{"action": "command", "display_name": "Run"}]
+    elif mode == "empty":
+        base["response"] = ""
+    elif mode == "hard_deny":
+        base["response"] = "I could not write .git/x: Permission denied. Matches user-configured deny rule."
+    elif mode == "quota":
+        base = {"status": "ERROR", "response": "RESOURCE_EXHAUSTED: quota exceeded"}
+    print(json.dumps(base))
+    sys.exit(0)
+
+sys.exit(2)
