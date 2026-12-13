@@ -130,6 +130,11 @@ def _dirty(workdir):
 
 
 PROTECTED_FOLDED = {p.casefold() for p in PROTECTED}
+# Folders a caller may open one code folder inside with --allow (some projects keep scripts in
+# .agents/skills/<name>/scripts/). Git, hooks, CI and secrets never open.
+LIFTABLE = {".agents", ".claude", ".codex", ".gemini", ".vscode", ".idea"}
+# Agent instructions stay closed inside an allowed folder too.
+AGENT_FILES = {"agents.md", "claude.md", "gemini.md", "skill.md"}
 
 
 # Inside any .git folder everything is watched except bulk data that cannot change what git
@@ -156,11 +161,41 @@ def _fingerprint(full):
     return "dir" if full.is_dir() else "other"
 
 
-def _protected(rel_parts):
-    return any(part.casefold() in PROTECTED_FOLDED for part in rel_parts)
+def _protected(rel_parts, allow=()):
+    folded = tuple(part.casefold() for part in rel_parts)
+    for prefix in allow:
+        if folded[:len(prefix)] == prefix:
+            rest = folded[len(prefix):]
+            return any(p in PROTECTED_FOLDED for p in rest) or bool(rest) and rest[-1] in AGENT_FILES
+    return any(p in PROTECTED_FOLDED for p in folded)
 
 
-def _tree_state(workdir):
+def _allowed_prefixes(workdir, raw):
+    """--allow folders as tuples of case-folded parts. Each must be an existing folder inside the
+    tree, reached without a symlink, at least one level below one of LIFTABLE, with no other
+    protected name on its path. Anything else is a usage error."""
+    root = Path(workdir).resolve()
+    out = []
+    for item in raw or ():
+        full = Path(item) if Path(item).is_absolute() else root / item
+        try:
+            rel = full.resolve().relative_to(root)
+        except ValueError:
+            raise SystemExit(f"delegate: --allow {item} is outside {root}") from None
+        if not full.is_dir() or Path(os.path.normpath(full)) != root / rel:
+            raise SystemExit(f"delegate: --allow {item} must be a folder inside the tree, not a link")
+        folded = tuple(p.casefold() for p in rel.parts)
+        hits = [i for i, p in enumerate(folded) if p in PROTECTED_FOLDED]
+        if len(hits) != 1 or folded[hits[0]] not in LIFTABLE or hits[0] == len(folded) - 1 \
+                or any(p in AGENT_FILES for p in folded):
+            raise SystemExit(
+                f"delegate: --allow {item} must be a folder below one of {', '.join(sorted(LIFTABLE))}, "
+                "such as .agents/skills/<name>/scripts; git, hooks, CI and secrets never open")
+        out.append(folded)
+    return tuple(out)
+
+
+def _tree_state(workdir, allow=()):
     """{relative path: fingerprint} for every symlink and every path under a protected name, at
     any depth and in any case, found by walking the folder itself: ignored files and nested
     repositories count too. Raises OSError when the folder cannot be walked."""
@@ -178,25 +213,25 @@ def _tree_state(workdir):
         for name in dirnames + filenames:
             full = Path(dirpath) / name
             rel = rel_dir / name
-            if full.is_symlink() or _protected(rel.parts):
+            if full.is_symlink() or _protected(rel.parts, allow):
                 state[str(rel)] = _fingerprint(full)
     if errors:
         raise OSError(f"cannot walk {root}: {errors[0]}")
     return state
 
 
-def _guard_violations(workdir, before):
+def _guard_violations(workdir, before, allow=()):
     """Paths this run created, changed or removed that no worker may touch: a protected name at
     any depth, compared without case, or a symlink. A second line behind the CLI's own rules,
     which match path strings and may miss `.Claude/` or a nested `AGENTS.md`."""
-    after = _tree_state(workdir)
+    after = _tree_state(workdir, allow)
     root = Path(workdir).resolve()
     bad = []
     for rel in sorted(set(before) | set(after)):
         if before.get(rel) == after.get(rel):
             continue
         fp = after.get(rel)
-        if fp and fp.startswith("link:") and not _protected(Path(rel).parts):
+        if fp and fp.startswith("link:") and not _protected(Path(rel).parts, allow):
             target = (root / rel).parent / fp[5:]
             try:
                 target.resolve().relative_to(root)
@@ -258,17 +293,17 @@ def _failed(pool, task, model, cfg, before, started, problem, error_text, run, w
     raise Unavailable(msg)
 
 
-def _snapshot_tree(workdir):
+def _snapshot_tree(workdir, allow=()):
     """The guard's view before a run. A tree that cannot be read is not handed to a worker."""
     try:
-        return _tree_state(workdir)
+        return _tree_state(workdir, allow)
     except OSError as exc:
         raise Unavailable(f"cannot check the working tree before the run: {exc}") from exc
 
 
-def _enforce_guard(pool, task, model, before, started, run, workdir, tree_before, extra):
+def _enforce_guard(pool, task, model, before, started, run, workdir, tree_before, extra, allow=()):
     try:
-        bad = _guard_violations(workdir, tree_before)
+        bad = _guard_violations(workdir, tree_before, allow)
     except OSError as exc:
         bad = [f"(the tree could not be checked after the run: {exc})"]
     if bad:
@@ -296,6 +331,23 @@ def _run(cmd, timeout, cwd, stdin_text=None):
         sensors._kill_group(proc)
 
 
+def _real_parts(workdir, folded):
+    """The on-disk spelling of an allowed folder, for the sandbox and the prompt."""
+    cur, parts = Path(workdir), []
+    for want in folded:
+        name = next((n for n in os.listdir(cur) if n.casefold() == want), want)
+        parts.append(name)
+        cur = cur / name
+    return parts
+
+
+def _allow_text(workdir, allow):
+    if not allow:
+        return ""
+    names = ", ".join("/".join(_real_parts(workdir, a)) for a in allow)
+    return f"- The brief is about code in {names}: you may edit files there, but no SKILL.md or AGENTS.md.\n"
+
+
 # --- Codex -------------------------------------------------------------------------------------
 
 
@@ -320,11 +372,15 @@ def codex(args, cfg):
     model = _codex_model(cfg, args.model)
     effort = args.effort or cfg["models"]["codex_effort"]
     workdir = Path(args.dir).resolve()
+    allow = _allowed_prefixes(workdir, getattr(args, "allow", None))
     run = _run_dir(pool, args.task)
     report, log = run / "report.md", run / "log.txt"
-    # Ignore sandbox relaxations in the user's Codex config: no extra writable roots, no network.
+    # Ignore sandbox relaxations in the user's Codex config: no network, and no writable root
+    # beyond the folders passed with --allow (Codex keeps .agents and .codex read-only otherwise;
+    # a root inside one opens that folder only, checked live 2026-12-14).
+    roots = [str(workdir.joinpath(*_real_parts(workdir, a))) for a in allow]
     common = ["-c", f"model_reasoning_effort={effort}", "-o", str(report),
-              "-c", "sandbox_workspace_write.writable_roots=[]",
+              "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots)}",
               "-c", "sandbox_workspace_write.network_access=false"]
     if model:
         common = ["-m", model] + common
@@ -336,6 +392,7 @@ def codex(args, cfg):
         if args.task == "implement":
             prompt = (
                 f"Read the brief at {brief} and implement it in this working tree.\n{LIMITS_TEXT}\n"
+                + _allow_text(workdir, allow) +
                 "When done, reply with: the files you changed, the commands you ran and what they "
                 "printed, and anything you could not do."
             )
@@ -355,12 +412,12 @@ def codex(args, cfg):
         cmd = ["codex", "exec", "review"] + target + ["-c", "sandbox_mode=read-only"] + common
         cwd, timeout = str(workdir), 1800
 
-    tree_before = _snapshot_tree(workdir) if args.task == "implement" else None
+    tree_before = _snapshot_tree(workdir, allow) if args.task == "implement" else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd)
     log.write_text(f"$ {' '.join(cmd)}\n\n--- stdout\n{out}\n--- stderr\n{err}", encoding="utf-8")
     if args.task == "implement":
-        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
+        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code}, allow)
     has_report = report.is_file() and report.read_text(encoding="utf-8", errors="replace").strip()
     if code != 0 or not has_report:
         problem = "timed out" if code is None else f"exit {code}" if code != 0 else "the run produced no report"
@@ -396,10 +453,11 @@ def agy(args, cfg):
     before = _gate(pool, cfg, "agy")
     run = _run_dir(pool, args.task)
     out_json, err_txt, report = run / "out.json", run / "err.txt", run / "report.md"
-    workdir = None
+    workdir, allow = None, ()
 
     if args.task == "implement":
         workdir = Path(args.dir).resolve()
+        allow = _allowed_prefixes(workdir, args.allow)
         src = Path(args.brief)
         if not src.is_file():
             raise SystemExit(f"delegate: no brief at {args.brief}")
@@ -413,11 +471,15 @@ def agy(args, cfg):
             "permissions": {
                 "allow": [f"read_file({workdir})", f"read_file({brief})", f"write_file({workdir})"],
                 "deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-                + [f"write_file({workdir / p})" for p in PROTECTED],
+                # A deny on a folder covers everything under it, so a folder that holds an
+                # --allow path loses its deny here; the guard after the run still holds the rest.
+                + [f"write_file({workdir / p})" for p in PROTECTED
+                   if not any(p.casefold() in a for a in allow)],
             },
         }
         prompt = (
             f"Read the brief at {brief} and implement it in {workdir} by editing files.\n{LIMITS_TEXT}\n"
+            + _allow_text(workdir, allow) +
             "- Do not run any command, not even a check: the caller runs it. Commands are refused.\n"
             "- Read and write only inside the folders named here. Any other read or write needs an "
             "approval nobody can give, and ends your run.\n"
@@ -448,13 +510,13 @@ def agy(args, cfg):
     # The prompt goes through stdin: argv is capped at 128 KiB per argument on Linux.
     cmd = ["agy", "--model", model, "--mode", mode, "--disable-slash-commands", "--settings",
            json.dumps(settings), "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
-    tree_before = _snapshot_tree(workdir) if workdir is not None else None
+    tree_before = _snapshot_tree(workdir, allow) if workdir is not None else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
     out_json.write_text(out, encoding="utf-8")
     err_txt.write_text(err, encoding="utf-8")
     if workdir is not None:
-        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
+        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code}, allow)
     reply, problem = _agy_result(out_json)
     data = store.read_json(out_json)
     tokens = (data.get("usage") or {}).get("total_tokens") if isinstance(data, dict) else None
@@ -478,12 +540,16 @@ def build_parser():
 
     c = sub.add_parser("codex", help="run a job on Codex")
     csub = c.add_subparsers(dest="task", required=True)
+    allow_help = ("a code folder under .agents/ or .claude/ (such as .agents/skills/<name>/scripts) that "
+                  "the worker may edit; repeat for more")
     for task in ("implement", "plan"):
         t = csub.add_parser(task)
         t.add_argument("brief")
         t.add_argument("--dir", default=".")
         t.add_argument("--model")
         t.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
+        if task == "implement":
+            t.add_argument("--allow", action="append", metavar="FOLDER", help=allow_help)
     r = csub.add_parser("review")
     g = r.add_mutually_exclusive_group(required=True)
     g.add_argument("--base")
@@ -498,6 +564,7 @@ def build_parser():
     ai.add_argument("brief")
     ai.add_argument("--dir", default=".")
     ai.add_argument("--model")
+    ai.add_argument("--allow", action="append", metavar="FOLDER", help=allow_help)
     ar = asub.add_parser("review")
     ar.add_argument("files", nargs="+")
     ar.add_argument("--model")

@@ -68,6 +68,7 @@ Opus on Google's quota and is small, so it is a reserve, not a workhorse).
 
 ```bash
 delegate codex implement BRIEF.md [--dir .] [--effort high]   # edits the tree, never commits
+                                    [--allow .agents/skills/x/scripts]  # code under .agents/
 delegate codex plan BRIEF.md                                    # read-only plan
 delegate codex review --base main                               # read-only bug hunt on the branch
 delegate agy implement BRIEF.md [--model gemini-4-neon-high]    # edits --dir only, no shell
@@ -84,6 +85,13 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - After every implementation `delegate` checks the files the run changed. A protected name at
   any depth (any case), or a symlink out of the tree, fails the run with exit 3 and a list of
   paths to discard first.
+- Code that lives under `.agents/` or `.claude/` (such as `.agents/skills/<name>/scripts/`) is
+  protected too. When the brief is about such code, pass that folder with
+  `--allow .agents/skills/<name>/scripts` (repeat for more). It opens that folder only:
+  `SKILL.md`, `AGENTS.md`, a nested protected name and everything around it stay closed, and
+  `.git`, hooks, `.github` and `.env` never open. Codex gets the folder as its one writable
+  root; Antigravity's deny on the outer folder is lifted and the check after the run holds
+  the rest.
 - Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
   still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after,
