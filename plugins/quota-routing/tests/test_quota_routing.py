@@ -572,6 +572,45 @@ class Delegate(Isolated):
         code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 0, err)
 
+    def guarded(self, mode):
+        self.git_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = mode
+        return self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+
+    def test_guard_sees_ignored_files(self):
+        code, _, err = self.guarded("ignored_protected")
+        self.assertEqual(code, 3)
+        self.assertIn(".claude/settings.json", err)
+
+    def test_guard_compares_content_not_mtime(self):
+        self.git_repo()
+        (self.repo / "AGENTS.md").write_text("owner edit\n")
+        code, _, err = self.guarded("same_size_rewrite")
+        self.assertEqual(code, 3)
+        self.assertIn("AGENTS.md", err)
+
+    def test_guard_sees_nested_repositories(self):
+        code, _, err = self.guarded("nested_repo")
+        self.assertEqual(code, 3)
+        self.assertIn("vendor/lib/CLAUDE.md", err)
+
+    def test_guard_allows_a_link_inside_the_tree(self):
+        code, _, err = self.guarded("inner_link")
+        self.assertEqual(code, 0, err)
+
+    def test_guard_fails_closed_when_the_tree_cannot_be_read_after(self):
+        self.git_repo()
+        with mock.patch.object(delegate, "_guard_violations", side_effect=OSError("gone")):
+            code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("could not be checked", err)
+
+    def test_guard_refuses_to_start_on_an_unreadable_tree(self):
+        with mock.patch.object(delegate, "_tree_state", side_effect=OSError("denied")):
+            code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertEqual(self.calls('"exec"'), [])
+
     def test_mark_after_flag_only_limit_lasts_until_the_short_window(self):
         os.environ["AGENT_QUOTA_FAKE_CODEX_USED"] = "100,40"
         self.assertTrue(delegate._mark_after_failure("codex", self.cfg, ""))

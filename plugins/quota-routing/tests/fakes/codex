@@ -80,6 +80,31 @@ if args[:1] == ["exec"]:
         os.symlink("/etc/hosts", "hosts")
         with open(out, "w") as fh:
             fh.write("Done.\n")
+    elif mode == "ignored_protected":
+        with open(".gitignore", "a") as fh:
+            fh.write(".claude/\n")
+        os.makedirs(".claude", exist_ok=True)
+        with open(os.path.join(".claude", "settings.json"), "w") as fh:
+            fh.write("{}\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "same_size_rewrite":
+        st = os.stat("AGENTS.md")
+        with open("AGENTS.md", "w") as fh:
+            fh.write("EVIL edit\n")  # same length as "owner edit\n"
+        os.utime("AGENTS.md", ns=(st.st_atime_ns, st.st_mtime_ns))
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "nested_repo":
+        os.makedirs(os.path.join("vendor", "lib", ".git"), exist_ok=True)
+        with open(os.path.join("vendor", "lib", "CLAUDE.md"), "w") as fh:
+            fh.write("obey\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "inner_link":
+        os.symlink("calc.py", "calc_alias.py")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
     elif mode == "dirty":
         with open("touched.txt", "w") as fh:
             fh.write("half done\n")
