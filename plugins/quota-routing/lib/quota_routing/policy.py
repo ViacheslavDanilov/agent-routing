@@ -1,0 +1,255 @@
+"""Turn readings into a state per pool, and states into a route per kind of work.
+
+States, from most headroom to least:
+
+    surplus   well under pace: spend it, use heavier models and higher effort
+    normal    use the project's routing table as written
+    economy   over pace or near a limit: move bulk work off this pool
+    critical  only for the orchestrator's pool: it may stop mid-task, keep it for dialog
+    exhausted at the limit, or a call failed on the limit: do not use until reset
+    unavailable  CLI missing, signed out, or no usable reading
+
+Pace is linear: projected = used / elapsed share of the window. Early in a window that share
+is floored, so one busy hour on Monday does not read as "will run out by Wednesday".
+"""
+
+from __future__ import annotations
+
+import copy
+import time
+
+from . import store
+
+ORDER = ["surplus", "normal", "economy", "critical", "exhausted", "unavailable"]
+
+DEFAULTS = {
+    "max_age_minutes": 30,
+    "refresh_minutes": 5,
+    "orchestrator": "claude",
+    "disabled": [],
+    "pace_min_elapsed": 0.25,
+    "thresholds": {
+        "exhausted_used": 98,
+        "surplus": {"weekly_projected": 60, "five_hour_used": 50},
+        "economy": {"weekly_projected": 110, "weekly_used": 85, "five_hour_used": 80},
+        # The orchestrator's pool turns to economy earlier: when it stops, the session stops.
+        "orchestrator_economy": {"weekly_projected": 100, "weekly_used": 75, "five_hour_used": 70},
+        "orchestrator_critical": {"weekly_used": 92, "five_hour_used": 90},
+    },
+    "models": {
+        "codex_implement": ["gpt-6.2-sol", "gpt-6.1-sol"],
+        "codex_effort": "high",
+        "agy_implement": "gemini-4-neon-high",
+        "agy_review": "gemini-4-neon-xhigh",
+        "agy_taste": "claude-sonnet-5-5-high",
+    },
+}
+
+
+def _merge(base, extra):
+    out = copy.deepcopy(base)
+    for k, v in (extra or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config():
+    user = store.read_json(store.config_path())
+    return _merge(DEFAULTS, user if isinstance(user, dict) else {})
+
+
+def projected(window, now, floor):
+    """Used % at the window's reset if spending continues at the average pace so far.
+
+    None when the window has usage but no reset time: there is no pace to speak of.
+    """
+    used = window["used"]
+    resets = window.get("resets_at")
+    if not resets:
+        if used > 0:
+            return None
+        elapsed = floor
+    else:
+        elapsed = 1 - (resets - now) / window["length"]
+        elapsed = min(max(elapsed, floor), 1.0)
+    return used / elapsed
+
+
+def _cleared_by_reading(mark, reading, cfg):
+    """A fresh vendor reading taken after the mark, with no limit flag and no full window,
+    beats the mark: the owner may have used a free reset, or the limit lifted early."""
+    if mark.get("source") == "error":
+        return False  # the reading never showed this limit, so it cannot clear it
+    if reading.get("status") != "ok" or reading.get("observed_at", 0) <= mark.get("set_at", 0):
+        return False
+    flags = reading.get("flags") or {}
+    if flags.get("ordinary_usage_allowed") is False or flags.get("limit_reached") or flags.get("spend_control_reached"):
+        return False
+    limit = cfg["thresholds"]["exhausted_used"]
+    return all(w["used"] < limit for w in reading.get("windows", []))
+
+
+def pool_state(reading, cfg, marks, now=None):
+    """Returns (state, reasons)."""
+    now = time.time() if now is None else now
+    pool = reading["pool"]
+    if pool in cfg.get("disabled", []):
+        return "unavailable", ["disabled in config"]
+    mark = marks.get(pool)
+    if mark and _cleared_by_reading(mark, reading, cfg):
+        mark = None
+    if mark:
+        mins = int((mark["until"] - now) / 60)
+        return "exhausted", [f"hit its limit ({mark.get('reason', '?')}), retry in {mins} min"]
+    status = reading.get("status")
+    if status in ("missing", "unknown"):
+        return "unavailable", [reading.get("reason") or status]
+    flags = reading.get("flags") or {}
+    if flags.get("ordinary_usage_allowed") is False or flags.get("limit_reached") or flags.get("spend_control_reached"):
+        return "exhausted", ["vendor reports the limit reached"]
+
+    t = cfg["thresholds"]
+    is_orch = pool == cfg.get("orchestrator")
+    econ = t["orchestrator_economy"] if is_orch else t["economy"]
+    floor = cfg["pace_min_elapsed"]
+    five = next((w for w in reading["windows"] if w["name"] == "5h"), None)
+    week = next((w for w in reading["windows"] if w["name"] == "7d"), None)
+    reasons = []
+    if status == "stale":
+        reasons.append(reading.get("reason") or "stale")
+
+    used_max = max((w["used"] for w in reading["windows"]), default=0)
+    if used_max >= t["exhausted_used"]:
+        return "exhausted", reasons + [f"a window is at {used_max:.0f}%"]
+
+    if is_orch:
+        crit = t["orchestrator_critical"]
+        if (week and week["used"] >= crit["weekly_used"]) or (five and five["used"] >= crit["five_hour_used"]):
+            return "critical", reasons + ["the orchestrator is close to its limit"]
+
+    proj = projected(week, now, floor) if week else None
+    if (five and five["used"] >= econ["five_hour_used"]) or (week and week["used"] >= econ["weekly_used"]) or (
+        proj is not None and proj >= econ["weekly_projected"]
+    ):
+        if proj is not None and proj >= econ["weekly_projected"]:
+            reasons.append(f"weekly on pace for {proj:.0f}% by reset")
+        return "economy", reasons
+
+    sur = t["surplus"]
+    if (
+        status == "ok"
+        and proj is not None
+        and proj <= sur["weekly_projected"]
+        and (five is None or five["used"] < sur["five_hour_used"])
+    ):
+        return "surplus", reasons + [f"weekly on pace for {proj:.0f}% by reset"]
+    return "normal", reasons
+
+
+def states(readings, cfg, marks=None, now=None):
+    marks = store.active_marks(now) if marks is None else marks
+    return {pool: pool_state(r, cfg, marks, now) for pool, r in readings.items()}
+
+
+# --- routes ------------------------------------------------------------------------------------
+
+USABLE = ("surplus", "normal", "economy")
+
+
+def _external_order(st, pools):
+    """Usable external pools, most headroom first; ties keep the given order."""
+    usable = [p for p in pools if st[p][0] in USABLE]
+    return sorted(usable, key=lambda p: ORDER.index(st[p][0]))
+
+
+REVIEW_CMD = {
+    "codex": "`delegate codex review --base <base>`",
+    "agy-gemini": "`delegate agy review <diff> BRIEF.md`",
+}
+HIGH_RISK = "on a high-risk path the project's Claude reviewer still runs; if it cannot, hold the merge"
+
+
+def _chain(options, last):
+    return ", else ".join(options + [last])
+
+
+def route(st, cfg):
+    """The worker for each kind of work, given pool states. Kinds follow the kit's role table.
+
+    Each entry lists its options in order, so after an exit 3 the session takes the next one
+    instead of asking again.
+    """
+    orch = st[cfg["orchestrator"]][0]
+    m = cfg["models"]
+    impl_cmd = {
+        "codex": "Codex `delegate codex implement BRIEF.md`",
+        "agy-gemini": f"Gemini `delegate agy implement BRIEF.md` ({m['agy_implement']})",
+    }
+    impl = _external_order(st, ["codex", "agy-gemini"])
+    lenses = _external_order(st, ["codex", "agy-gemini"])
+    taste_reserve = st["agy-claude"][0] in USABLE
+    claude_can_run = orch not in ("exhausted",)
+
+    r = {}
+    if orch == "surplus":
+        r["implement"] = "the session (Claude); headroom is spare, keep the project table"
+        r["taste"] = "crafter at xhigh"
+        r["plan"] = "planner at xhigh; Fable for a foundational decision"
+        r["review"] = "reviewer on Opus at xhigh on every pass, not only risky paths"
+    elif orch in ("normal", "unavailable"):
+        r["implement"] = "the session (Claude), as the project table says"
+        r["taste"] = "crafter, as the project table says"
+        r["plan"] = "planner, as the project table says"
+        r["review"] = "reviewer, as the project table says"
+    elif orch == "economy":
+        r["implement"] = _chain([impl_cmd[p] for p in impl], "the session (Claude)")
+        r["taste"] = "crafter on Sonnet at high, not xhigh"
+        r["plan"] = "planner on Opus at high, only for a structural change"
+        r["review"] = f"reviewer on Sonnet at high; {HIGH_RISK.replace('still runs', 'runs on Opus')}"
+    else:  # critical or exhausted
+        stop = "stop and tell the owner: no pool can do it"
+        r["implement"] = _chain([impl_cmd[p] for p in impl], stop)
+        r["taste"] = (
+            f"Claude via Antigravity `delegate agy implement BRIEF.md --model {m['agy_taste']}` (small pool)"
+            if taste_reserve
+            else "pause taste work and tell the owner"
+        )
+        plan_opts = ["Codex read-only `delegate codex plan BRIEF.md --effort xhigh`"] if "codex" in impl else []
+        r["plan"] = _chain(plan_opts, "planner on Opus at high" if claude_can_run else stop)
+        review_opts = [REVIEW_CMD[p] for p in lenses]
+        r["review"] = _chain(review_opts, "reviewer on Sonnet at high" if claude_can_run else stop) + (
+            f"; the session judges the findings; {HIGH_RISK}"
+        )
+
+    no_claude_lens = orch in ("critical", "exhausted")
+    r["bug_hunt"] = _chain(
+        [REVIEW_CMD[p] for p in lenses],
+        "not run: record it as not run" if no_claude_lens else "/code-review in a fresh subagent",
+    )
+    # A second opinion comes from a family that did not write the code. When the route sends
+    # implementation to an external worker, that worker's pool is left out here.
+    second = _external_order(st, ["agy-gemini", "codex"])
+    if orch in ("economy", "critical", "exhausted") and impl:
+        second = [p for p in second if p != impl[0]]
+    r["second_opinion"] = _chain(
+        [REVIEW_CMD[p] for p in second], "not run: record it as not run"
+    ) + "; skip the pool whose worker wrote the change"
+    r["run"] = "runner on Haiku" if orch not in ("critical", "exhausted") else "run commands in Bash yourself"
+    return r
+
+
+def summary_line(pool, state, reasons, reading):
+    parts = []
+    for w in reading.get("windows", []):
+        parts.append(f"{w['name']} {w['used']:.0f}%")
+    nums = ", ".join(parts)
+    why = "; ".join(reasons)
+    text = f"{pool} {state.upper()}"
+    if nums:
+        text += f" ({nums})"
+    if why:
+        text += f": {why}"
+    return text
