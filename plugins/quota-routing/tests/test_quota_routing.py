@@ -675,6 +675,49 @@ class Delegate(Isolated):
         self.assertIn(f"write_file({self.repo.resolve() / '.agents/skills/x/scripts/node_modules'})", denies)
         self.assertFalse(any("README.md" in d for d in denies))
 
+    def protect(self, *lines):
+        f = self.repo / ".agents" / "delegate-protect"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("# design rules\n" + "\n".join(lines) + "\n")
+
+    def test_project_protect_list_closes_files_inside_an_allowed_folder(self):
+        scripts = self.skill_repo()
+        (scripts / "render.mjs").write_text("rules\n")
+        self.protect(".agents/skills/x/scripts/render.mjs")
+        allow = delegate.Scope(delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"]),
+                               delegate._extra_protected(self.repo))
+        before = delegate._tree_state(self.repo, allow)
+        (scripts / "render.mjs").write_text("changed\n")
+        (scripts / "a.mjs").write_text("export const a = 5;\n")
+        self.assertEqual(delegate._guard_violations(self.repo, before, allow), [".agents/skills/x/scripts/render.mjs"])
+        self.assertIn(f"write_file({self.repo / '.agents/skills/x/scripts/render.mjs'})",
+                      delegate._agy_denies(self.repo, allow))
+        self.assertIn("render.mjs", delegate._allow_text(self.repo, allow))
+
+    def test_project_protect_list_works_without_allow(self):
+        self.git_repo()
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "theme.css").write_text("a\n")
+        self.protect("src/theme.css")
+        allow = delegate.Scope((), delegate._extra_protected(self.repo))
+        before = delegate._tree_state(self.repo, allow)
+        (self.repo / "src" / "theme.css").write_text("b\n")
+        self.assertEqual(delegate._guard_violations(self.repo, before, allow), ["src/theme.css"])
+
+    def test_project_protect_list_rejects_paths_outside(self):
+        self.git_repo()
+        self.protect("../elsewhere")
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 2, err)
+        self.assertIn("delegate-protect:2", err)
+
+    def test_version_comes_from_the_manifest(self):
+        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            delegate.main(["--version"])
+        self.assertEqual(out.getvalue().strip(), "delegate " + manifest["version"])
+
     def test_allow_watches_the_folder_itself(self):
         scripts = self.skill_repo()
         allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])

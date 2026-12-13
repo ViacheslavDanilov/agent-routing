@@ -25,7 +25,7 @@ import traceback
 import unicodedata
 from pathlib import Path
 
-from . import policy, sensors, store
+from . import plugin_version, policy, sensors, store
 
 UNAVAILABLE = 3
 
@@ -140,7 +140,7 @@ SKILL_ROOTS = {".agents", ".claude"}
 CODE_DIRS = {"scripts", "src", "lib", "bin", "tests", "test"}
 # Paths under a lifted .agents or .claude that Antigravity is denied whether they exist or not.
 WELL_KNOWN = ("settings.json", "settings.local.json", "hooks", "agents", "commands", "rules",
-              "output-styles", "AGENTS.md", "CLAUDE.md", ".mcp.json")
+              "output-styles", "AGENTS.md", "CLAUDE.md", ".mcp.json", "delegate-protect")
 AGY_SETTINGS_MAX = 100_000  # Linux caps one argument at 128 KiB
 
 
@@ -172,10 +172,47 @@ def _under(rel_parts, prefix):
     return tuple(rel_parts[:len(prefix)]) == prefix
 
 
+class Scope(tuple):
+    """The --allow folders, plus the paths the project itself protects (PROTECT_FILES)."""
+
+    def __new__(cls, allow=(), extra=()):
+        obj = super().__new__(cls, allow)
+        obj.extra = tuple(extra)
+        return obj
+
+
+# A project lists more paths no worker may change, one per line, relative to the repository
+# root: files whose content is a rule rather than code, such as a renderer that encodes a design
+# system. Both locations are themselves protected, so a worker cannot edit the list.
+PROTECT_FILES = (".agents/delegate-protect", ".claude/delegate-protect")
+
+
+def _extra_protected(workdir):
+    root = Path(workdir)
+    out = []
+    for name in PROTECT_FILES:
+        f = root / name
+        if not f.is_file():
+            continue
+        for n, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            path = Path(os.path.normpath(line))
+            if path.is_absolute() or path.parts[:1] == ("..",):
+                raise SystemExit(f"delegate: {name}:{n}: {line!r} must be a path inside the repository")
+            out.append(path.parts)
+    return tuple(out)
+
+
 def _protected(rel_parts, allow=()):
-    """A protected name at any depth, compared without case. Inside an --allow folder (matched by
-    its exact on-disk names) only a nested protected name or a Markdown file stays protected:
-    Markdown in a skill is instructions."""
+    """A protected name at any depth, compared without case, or a path the project protects.
+    Inside an --allow folder (matched by its exact on-disk names) only a nested protected name or
+    a Markdown file stays protected: Markdown in a skill is instructions."""
+    folded = tuple(p.casefold() for p in rel_parts)
+    for e in getattr(allow, "extra", ()):
+        if folded[:len(e)] == tuple(p.casefold() for p in e):
+            return True
     for prefix in allow:
         if _under(rel_parts, prefix):
             rest = rel_parts[len(prefix):]
@@ -241,6 +278,7 @@ def _agy_denies(workdir, allow):
     root = Path(workdir)
     lifted = {a[0].casefold() for a in allow}
     denies = [root / p for p in PROTECTED if p.casefold() not in lifted]
+    denies += [root.joinpath(*e) for e in getattr(allow, "extra", ())]
     for a in allow:
         denies += [root / a[0] / w for w in WELL_KNOWN]
         denies.append(root.joinpath(*a[:3]) / "SKILL.md")
@@ -419,10 +457,14 @@ def _run(cmd, timeout, cwd, stdin_text=None):
 
 
 def _allow_text(workdir, allow):
-    if not allow:
-        return ""
-    names = ", ".join("/".join(a) for a in allow)
-    return f"- The brief is about code in {names}: you may edit files there, but no Markdown file.\n"
+    text = ""
+    if allow:
+        names = ", ".join("/".join(a) for a in allow)
+        text += f"- The brief is about code in {names}: you may edit files there, but no Markdown file.\n"
+    extra = getattr(allow, "extra", ())
+    if extra:
+        text += "- The project forbids any edit to: " + ", ".join("/".join(e) for e in extra) + ".\n"
+    return text
 
 
 # --- Codex -------------------------------------------------------------------------------------
@@ -446,7 +488,8 @@ def _codex_model(cfg, override):
 def codex(args, cfg):
     pool = "codex"
     workdir = Path(args.dir).resolve()
-    allow = _allowed_prefixes(workdir, getattr(args, "allow", None))  # a bad value is exit 2 on any worker
+    # A bad value is exit 2 on any worker, so it is checked before the quota gate.
+    allow = Scope(_allowed_prefixes(workdir, getattr(args, "allow", None)), _extra_protected(workdir))
     before = _gate(pool, cfg, "codex")
     model = _codex_model(cfg, args.model)
     effort = args.effort or cfg["models"]["codex_effort"]
@@ -530,7 +573,7 @@ def agy(args, cfg):
     workdir, allow = None, ()
     if args.task == "implement":
         workdir = Path(args.dir).resolve()
-        allow = _allowed_prefixes(workdir, args.allow)  # a bad value is exit 2 on any worker
+        allow = Scope(_allowed_prefixes(workdir, args.allow), _extra_protected(workdir))
     before = _gate(pool, cfg, "agy")
     run = _run_dir(pool, args.task)
     out_json, err_txt, report = run / "out.json", run / "err.txt", run / "report.md"
@@ -614,6 +657,7 @@ def agy(args, cfg):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="delegate", description=__doc__.split("\n\n")[0])
+    p.add_argument("--version", action="version", version="%(prog)s " + plugin_version())
     sub = p.add_subparsers(dest="worker", required=True)
 
     c = sub.add_parser("codex", help="run a job on Codex")
