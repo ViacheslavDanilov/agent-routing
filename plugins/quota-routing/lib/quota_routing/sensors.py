@@ -91,6 +91,7 @@ def run_cmd(args, timeout, stdin_text=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
         start_new_session=True,
         env=_clean_env(),
     )
@@ -315,12 +316,12 @@ def read_agy(timeout=30, now=None):
     pools = ("agy-gemini", "agy-claude")
     if shutil.which("agy") is None:
         return {p: _reading(p, "missing", reason="agy CLI not installed") for p in pools}
-    code, out, _ = run_cmd(["agy", "usage", "--json"], timeout)
     try:
+        code, out, _ = run_cmd(["agy", "usage", "--json"], timeout)
         if code != 0:
             raise ValueError("timed out" if code is None else f"exit {code}")
         data = json.loads(out)
-        if data.get("status") != "SUCCESS":
+        if not isinstance(data, dict) or data.get("status") != "SUCCESS":
             raise ValueError(f"status {data.get('status')}")
         found = parse_agy(data, now)
     except Exception as exc:  # fail closed on anything, expected or not
@@ -338,14 +339,23 @@ def readings_path():
 
 
 def refresh(max_age_s, timeout=20):
-    """Read the external pools now and cache them. Claude comes from its snapshot file."""
+    """Read the external pools now and cache them. Claude comes from its snapshot file.
+
+    A refresh that finishes after a newer one has written the cache leaves it alone, so a slow
+    run that timed out never overwrites good readings.
+    """
     import concurrent.futures as cf
 
+    started = time.time()
     with cf.ThreadPoolExecutor(max_workers=2) as ex:
         codex_f = ex.submit(read_codex, timeout)
         agy_f = ex.submit(read_agy, timeout)
         readings = {"codex": codex_f.result(), **agy_f.result()}
-    store.write_json(readings_path(), {"at": int(time.time()), "readings": readings})
+    current = store.read_json(readings_path())
+    newer = isinstance(current, dict) and isinstance(current.get("started"), (int, float)) \
+        and current["started"] > started
+    if not newer:
+        store.write_json(readings_path(), {"at": int(time.time()), "started": started, "readings": readings})
     return collect(max_age_s, cached_only=True)
 
 
@@ -357,17 +367,23 @@ def collect(max_age_s, cached_only=False, now=None):
     """
     now = time.time() if now is None else now
     cache = store.read_json(readings_path())
-    if not isinstance(cache, dict) and not cached_only:
-        return refresh(max_age_s)
+    if not isinstance(cache, dict):
+        if not cached_only:
+            return refresh(max_age_s)
+        cache = {}
     readings = {"claude": read_claude(max_age_s, now)}
-    cached = (cache or {}).get("readings") or {}
+    cached = cache.get("readings")
+    cached = cached if isinstance(cached, dict) else {}
     for pool in POOLS[1:]:
         r = cached.get(pool)
         if not isinstance(r, dict):
             readings[pool] = _reading(pool, "unknown", reason="not read yet")
             continue
         r = dict(r)
-        if r.get("status") == "ok" and now - r.get("observed_at", 0) > max_age_s:
+        if not isinstance(r.get("observed_at"), (int, float)):
+            readings[pool] = _reading(pool, "unknown", reason="bad cached reading")
+            continue
+        if r.get("status") == "ok" and now - r["observed_at"] > max_age_s:
             r["status"] = "stale"
             r["reason"] = f"read {int((now - r['observed_at']) / 60)} min ago"
         # A window that reset since it was read is back to zero.

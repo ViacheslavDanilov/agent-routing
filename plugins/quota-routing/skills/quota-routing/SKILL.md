@@ -81,6 +81,9 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
   Antigravity run: exit 3. A write to a protected path (`.git`, `.claude`, `.agents`,
   `.github`, `AGENTS.md`, `.env` and similar) is refused without ending the run; `delegate`
   warns, and the diff shows what is missing.
+- After every implementation `delegate` checks the files the run changed. A protected name at
+  any depth (any case), or a symlink out of the tree, fails the run with exit 3 and a list of
+  paths to discard first.
 - Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
   still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after,

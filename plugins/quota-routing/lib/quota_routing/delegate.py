@@ -127,6 +127,71 @@ def _dirty(workdir):
     return [line[3:] for line in out.splitlines() if line.strip()]
 
 
+PROTECTED_FOLDED = {p.casefold() for p in PROTECTED}
+
+
+def _tree_state(workdir):
+    """{path: fingerprint} for every changed or untracked file, or None outside a git tree."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(workdir), "status", "--porcelain", "-z", "--untracked-files=all"],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    state = {}
+    entries = out.stdout.split(b"\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i].decode("utf-8", "replace")
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":  # a rename carries the old path as the next entry
+            i += 1
+        path = entry[3:]
+        full = Path(workdir) / path
+        try:
+            if full.is_symlink():
+                fp = "link:" + os.readlink(full)
+            elif full.is_file():
+                st = full.stat()
+                fp = f"{st.st_size}:{st.st_mtime_ns}"
+            else:
+                fp = "gone"
+        except OSError:
+            fp = "?"
+        state[path] = fp
+    return state
+
+
+def _guard_violations(workdir, before):
+    """Paths this run touched that no worker may touch: a protected name at any depth, compared
+    without case, or a symlink that points outside the tree. A second line behind the CLI's own
+    rules, which match path strings and may miss `.Claude/` or a nested `AGENTS.md`."""
+    after = _tree_state(workdir)
+    if after is None or before is None:
+        return []
+    root = Path(workdir).resolve()
+    bad = []
+    for path, fp in after.items():
+        if before.get(path) == fp:
+            continue  # unchanged by this run
+        parts = {part.casefold() for part in Path(path).parts}
+        if parts & PROTECTED_FOLDED:
+            bad.append(path)
+            continue
+        if fp.startswith("link:"):
+            target = (root / path).parent / fp[5:]
+            try:
+                target.resolve().relative_to(root)
+            except ValueError:
+                bad.append(f"{path} (symlink out of the tree)")
+    return bad
+
+
 def _run_dir(pool, task):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     d = store.state_dir() / "runs" / f"{stamp}-{pool}-{task}-{os.getpid()}"
@@ -177,10 +242,21 @@ def _failed(pool, task, model, cfg, before, started, problem, error_text, run, w
     raise Unavailable(msg)
 
 
+def _enforce_guard(pool, task, model, before, started, run, workdir, tree_before, extra):
+    bad = _guard_violations(workdir, tree_before)
+    if bad:
+        _ledger(pool, task, model, before, None, started, False, dict(extra, guard=bad))
+        raise Unavailable(
+            "the worker changed paths no worker may change: " + ", ".join(bad[:10])
+            + ". Discard those changes (git checkout / rm) before anything else; output in " + str(run)
+        )
+
+
 def _run(cmd, timeout, cwd, stdin_text=None):
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=_worker_env(),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True,
+        env=_worker_env(),
     )
     try:
         out, err = proc.communicate(stdin_text, timeout=timeout)
@@ -219,7 +295,10 @@ def codex(args, cfg):
     workdir = Path(args.dir).resolve()
     run = _run_dir(pool, args.task)
     report, log = run / "report.md", run / "log.txt"
-    common = ["-c", f"model_reasoning_effort={effort}", "-o", str(report)]
+    # Ignore sandbox relaxations in the user's Codex config: no extra writable roots, no network.
+    common = ["-c", f"model_reasoning_effort={effort}", "-o", str(report),
+              "-c", "sandbox_workspace_write.writable_roots=[]",
+              "-c", "sandbox_workspace_write.network_access=false"]
     if model:
         common = ["-m", model] + common
 
@@ -249,11 +328,16 @@ def codex(args, cfg):
         cmd = ["codex", "exec", "review"] + target + ["-c", "sandbox_mode=read-only"] + common
         cwd, timeout = str(workdir), 1800
 
+    tree_before = _tree_state(workdir) if args.task == "implement" else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd)
     log.write_text(f"$ {' '.join(cmd)}\n\n--- stdout\n{out}\n--- stderr\n{err}", encoding="utf-8")
-    if not (report.is_file() and report.stat().st_size > 0):
-        _failed(pool, args.task, model, cfg, before, started, f"the run produced no report (exit {code})",
+    if args.task == "implement":
+        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
+    has_report = report.is_file() and report.read_text(encoding="utf-8", errors="replace").strip()
+    if code != 0 or not has_report:
+        problem = "timed out" if code is None else f"exit {code}" if code != 0 else "the run produced no report"
+        _failed(pool, args.task, model, cfg, before, started, f"{problem} (a partial report is not a result)",
                 err[-4000:], run, workdir, {"exit": code})
     _succeeded(pool, args.task, model, before, started, report, {"exit": code})
 
@@ -296,10 +380,14 @@ def agy(args, cfg):
         brief = run / "BRIEF.md"
         shutil.copyfile(src, brief)
         settings = {
+            # Explicit, so a permissive default in the user's own agy settings never applies:
+            # anything not allowed below needs approval, which headless mode cannot give.
+            "toolPermission": "request-review",
             "permissions": {
                 "allow": [f"read_file({workdir})", f"read_file({brief})", f"write_file({workdir})"],
-                "deny": ["command(*)"] + [f"write_file({workdir / p})" for p in PROTECTED],
-            }
+                "deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
+                + [f"write_file({workdir / p})" for p in PROTECTED],
+            },
         }
         prompt = (
             f"Read the brief at {brief} and implement it in {workdir} by editing files.\n{LIMITS_TEXT}\n"
@@ -332,8 +420,11 @@ def agy(args, cfg):
     # The prompt goes through stdin: argv is capped at 128 KiB per argument on Linux.
     cmd = ["agy", "--model", model, "--mode", mode, "--disable-slash-commands", "--settings",
            json.dumps(settings), "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
+    tree_before = _tree_state(workdir) if workdir is not None else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
+    if workdir is not None:
+        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
     out_json.write_text(out, encoding="utf-8")
     err_txt.write_text(err, encoding="utf-8")
     reply, problem = _agy_result(out_json)

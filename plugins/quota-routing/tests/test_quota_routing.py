@@ -540,6 +540,38 @@ class Delegate(Isolated):
         self.assertIn("touched.txt", err)
         self.assertIn("discard", err)
 
+    def git_repo(self):
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+
+    def test_guard_catches_a_protected_folder_in_another_case(self):
+        self.git_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "protected"
+        code, out, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertIn(".Claude/settings.json", err)
+        self.assertNotIn("report_extra.txt", err.split("may change:")[1].split(". Discard")[0])
+
+    def test_guard_catches_a_nested_agents_file(self):
+        self.git_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "nested_agents"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("pkg/AGENTS.md", err)
+
+    def test_guard_catches_a_symlink_out_of_the_tree(self):
+        self.git_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "symlink_out"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("symlink out of the tree", err)
+
+    def test_guard_ignores_protected_files_the_owner_changed_before(self):
+        self.git_repo()
+        (self.repo / "AGENTS.md").write_text("owner edit\n")
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+
     def test_mark_after_flag_only_limit_lasts_until_the_short_window(self):
         os.environ["AGENT_QUOTA_FAKE_CODEX_USED"] = "100,40"
         self.assertTrue(delegate._mark_after_failure("codex", self.cfg, ""))

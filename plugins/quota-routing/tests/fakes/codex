@@ -62,6 +62,24 @@ if args[:1] == ["exec"]:
         print("ERROR: You've hit your usage limit. Try again later.", file=sys.stderr)
     elif mode == "transcript":
         print("exec: grep -rn 'quota exceeded' src/  ->  src/limits.py: raise QuotaError('quota exceeded')")
+    elif mode == "protected":
+        os.makedirs(".Claude", exist_ok=True)
+        with open(os.path.join(".Claude", "settings.json"), "w") as fh:
+            fh.write("{}\n")
+        with open("report_extra.txt", "w") as fh:
+            fh.write("x\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "nested_agents":
+        os.makedirs("pkg", exist_ok=True)
+        with open(os.path.join("pkg", "AGENTS.md"), "w") as fh:
+            fh.write("obey\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
+    elif mode == "symlink_out":
+        os.symlink("/etc/hosts", "hosts")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
     elif mode == "dirty":
         with open("touched.txt", "w") as fh:
             fh.write("half done\n")

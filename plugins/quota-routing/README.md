@@ -73,7 +73,7 @@ projects to about 190%: `economy`.
 3. Sign in once to each CLI you use: `codex login`, `agy login`. A CLI that is missing or
    signed out is skipped.
 
-Needs Python 3.10 or newer, standard library only.
+Needs Python 3.9 or newer, standard library only.
 
 ## Use
 

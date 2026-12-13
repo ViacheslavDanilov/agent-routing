@@ -5,8 +5,11 @@ import sys
 
 sys.dont_write_bytecode = True  # keep the installed plugin folder clean
 
-if sys.version_info < (3, 10):
-    sys.exit("agent-quota: needs Python 3.10 or newer")
+if sys.version_info < (3, 9):
+    # A hook must never fail a prompt: stay silent for the hook and the statusline.
+    if sys.argv[1:2] in (["hook"], ["record-claude"], ["refresh"]):
+        sys.exit(0)
+    sys.exit("agent-quota: needs Python 3.9 or newer")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 
 from quota_routing.cli import main  # noqa: E402

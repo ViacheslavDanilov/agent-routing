@@ -99,20 +99,32 @@ def active_marks(now: float | None = None) -> dict:
     }
 
 
+@contextlib.contextmanager
+def _marks_lock():
+    """A blocking lock around a read-modify-write of marks.json."""
+    with open(state_dir() / "marks.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def set_mark(pool: str, until: float, reason: str) -> None:
-    # Two writers racing can drop one mark; the next failed call on that pool sets it again.
-    data = active_marks()
-    data[pool] = {"until": int(until), "reason": reason, "set_at": int(time.time())}
-    write_json(marks_path(), data)
+    with _marks_lock():
+        data = active_marks()
+        data[pool] = {"until": int(until), "reason": reason, "set_at": int(time.time())}
+        write_json(marks_path(), data)
 
 
 def clear_mark(pool: str) -> bool:
-    data = active_marks()
-    if pool not in data:
-        return False
-    del data[pool]
-    write_json(marks_path(), data)
-    return True
+    with _marks_lock():
+        data = active_marks()
+        if pool not in data:
+            return False
+        del data[pool]
+        write_json(marks_path(), data)
+        return True
 
 
 # --- per-session hook state ------------------------------------------------------------------

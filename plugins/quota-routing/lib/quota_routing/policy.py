@@ -222,10 +222,16 @@ def route(st, cfg):
             f"; the session judges the findings; {HIGH_RISK}"
         )
 
-    r["bug_hunt"] = _chain([REVIEW_CMD[p] for p in lenses], "/code-review in a fresh subagent")
-    # A second opinion comes from a family that did not write the code. When the code came
-    # from a delegated worker, that worker's pool is skipped.
-    second = [p for p in _external_order(st, ["agy-gemini", "codex"])]
+    no_claude_lens = orch in ("critical", "exhausted")
+    r["bug_hunt"] = _chain(
+        [REVIEW_CMD[p] for p in lenses],
+        "not run: record it as not run" if no_claude_lens else "/code-review in a fresh subagent",
+    )
+    # A second opinion comes from a family that did not write the code. When the route sends
+    # implementation to an external worker, that worker's pool is left out here.
+    second = _external_order(st, ["agy-gemini", "codex"])
+    if orch in ("economy", "critical", "exhausted") and impl:
+        second = [p for p in second if p != impl[0]]
     r["second_opinion"] = _chain(
         [REVIEW_CMD[p] for p in second], "not run: record it as not run"
     ) + "; skip the pool whose worker wrote the change"

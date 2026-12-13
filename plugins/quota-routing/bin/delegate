@@ -5,8 +5,8 @@ import sys
 
 sys.dont_write_bytecode = True  # keep the installed plugin folder clean
 
-if sys.version_info < (3, 10):
-    sys.exit("delegate: needs Python 3.10 or newer")
+if sys.version_info < (3, 9):
+    sys.exit("delegate: needs Python 3.9 or newer")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 
 from quota_routing.delegate import main  # noqa: E402
