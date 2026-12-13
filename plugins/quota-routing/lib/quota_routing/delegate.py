@@ -7,7 +7,8 @@
     delegate agy   review    <file>... [--model M]                 no tools at all
 
 Prints the report path on stdout. Exit 3 means "this worker is not available now: use the
-fallback row". Exit 2 is a usage error. Nothing here commits, pushes or installs.
+fallback row", and covers every failure, expected or not. Exit 2 is a usage error. Nothing
+here commits, pushes or installs.
 """
 
 from __future__ import annotations
@@ -17,17 +18,38 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import policy, sensors, store
 
 UNAVAILABLE = 3
+
+# Vendor error strings only, searched in stderr or an error status, never in the transcript:
+# a job about rate limiting must not park the pool.
 LIMIT_PATTERN = re.compile(
-    r"usage limit|rate[ _-]?limit|quota|resource_exhausted|\b429\b|limit (?:reached|exceeded)|exceeded your",
+    r"you've hit your usage limit|usage limit reached|rate_limit_exceeded|resource_exhausted"
+    r"|quota exceeded|exceeded your (?:current )?quota",
     re.I,
 )
+
+# Paths an Antigravity worker may never write, even inside the working tree: git internals and
+# hooks (they run code at commit time), agent rules and settings, CI, secrets, editor tasks.
+# A deny on a folder covers everything under it (checked live, 2026-12-13).
+PROTECTED = (
+    ".git", ".husky", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml",
+    ".claude", ".agents", ".github", ".gemini", ".codex", ".vscode", ".idea",
+    "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".env", ".env.local", ".envrc", ".mcp.json",
+)
+# A deny rule does not end an Antigravity run and is not listed in `denied_actions`: the model
+# is told, skips the write and says so in its reply (checked live, 2026-12-13).
+DENY_NOTICE = "Matches user-configured deny rule"
+
+# Variables that would make a worker bill an API account instead of the subscription.
+SECRET_ENV = re.compile(r"(_API_KEY|_AUTH_TOKEN|_ACCESS_TOKEN|_BASE_URL)$|^(ANTHROPIC|OPENAI|GEMINI|GOOGLE_GENAI)_")
 
 LIMITS_TEXT = """Limits:
 - Edit only what the brief names. Never run git add, git commit, git push or any command that
@@ -56,11 +78,17 @@ def _read_pool(pool):
 
 
 def _windows_brief(reading):
-    return {w["name"]: round(w["used"], 1) for w in reading.get("windows", [])}
+    return {w["name"]: round(w["used"], 1) for w in (reading or {}).get("windows", [])}
+
+
+def _worker_env():
+    return {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}
 
 
 def _gate(pool, cfg, cli):
     """Refuse to start on a pool that cannot run. Returns the reading taken before the run."""
+    if pool in cfg.get("disabled", []):
+        raise Unavailable(f"{pool} is disabled in the config")
     if shutil.which(cli) is None:
         raise Unavailable(f"the {cli} CLI is not installed")
     reading = _read_pool(pool)
@@ -72,20 +100,31 @@ def _gate(pool, cfg, cli):
     return reading
 
 
-def _mark_after_failure(pool, cfg, text):
-    """After a failed run: if the pool is at its limit, park it until the window resets."""
+def _mark_after_failure(pool, cfg, error_text):
+    """After a failed run: if the pool is at its limit, park it until the blocking window resets."""
     reading = _read_pool(pool)
     state, _ = policy.pool_state(reading, cfg, {})
-    resets = [w["resets_at"] for w in reading.get("windows", []) if w.get("resets_at")]
     if state == "exhausted":
-        full = [w["resets_at"] for w in reading["windows"] if w.get("resets_at") and w["used"] >= 98]
-        until = max(full or resets or [time.time() + 3600])
-        store.set_mark(pool, until, "vendor reading at the limit")
+        limit = cfg["thresholds"]["exhausted_used"]
+        blocking = [w["resets_at"] for w in reading.get("windows", []) if w.get("resets_at") and w["used"] >= limit]
+        if not blocking:  # a vendor flag, no full window: the short window is the likely one
+            blocking = [w["resets_at"] for w in reading.get("windows", []) if w.get("resets_at") and w["name"] == "5h"]
+        store.set_mark(pool, min(blocking) if blocking else time.time() + 3600, "vendor reading at the limit")
         return True
-    if LIMIT_PATTERN.search(text or ""):
-        store.set_mark(pool, time.time() + 1800, "the run failed with a limit message")
+    if LIMIT_PATTERN.search(error_text or ""):
+        store.set_mark(pool, time.time() + 1800, "the run failed with a limit error")
         return True
     return False
+
+
+def _dirty(workdir):
+    """Files the failed worker left changed, so the fallback does not start on a half-edited tree."""
+    try:
+        out = subprocess.run(["git", "-C", str(workdir), "status", "--porcelain"], capture_output=True,
+                             text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return [line[3:] for line in out.splitlines() if line.strip()]
 
 
 def _run_dir(pool, task):
@@ -108,26 +147,50 @@ def _prune_runs(keep_days=7):
             pass
 
 
-def _finish(pool, task, model, cfg, before, started, ok, report, extra=None):
-    after = _read_pool(pool) if ok else None
+def _ledger(pool, task, model, before, after, started, ok, extra):
     record = {
-        "at": int(time.time()),
-        "pool": pool,
-        "task": task,
-        "model": model,
-        "ok": ok,
-        "seconds": int(time.time() - started),
-        "before": _windows_brief(before),
-        "after": _windows_brief(after) if after else None,
-        "cwd": os.getcwd(),
+        "at": int(time.time()), "pool": pool, "task": task, "model": model, "ok": ok,
+        "seconds": int(time.time() - started), "before": _windows_brief(before),
+        "after": _windows_brief(after) if after else None, "cwd": os.getcwd(),
     }
     record.update(extra or {})
     store.append_jsonl(store.state_dir() / "ledger.jsonl", record)
-    if ok and after:
+    return record
+
+
+def _succeeded(pool, task, model, before, started, report, extra=None):
+    record = _ledger(pool, task, model, before, _read_pool(pool), started, True, extra)
+    if record["after"]:
         delta = {k: round(v - record["before"].get(k, 0), 1) for k, v in record["after"].items()}
         _say(f"{pool} quota used by this run: {delta} (now {record['after']})")
-    if ok:
-        print(report)
+    print(report)
+
+
+def _failed(pool, task, model, cfg, before, started, problem, error_text, run, workdir=None, extra=None):
+    marked = _mark_after_failure(pool, cfg, error_text)
+    _ledger(pool, task, model, before, None, started, False, extra)
+    msg = problem + (" (pool parked until its limit resets)" if marked else "") + f"; output in {run}"
+    if task == "implement" and workdir is not None:
+        changed = _dirty(workdir)
+        if changed:
+            msg += f". The tree has changes from this run ({', '.join(changed[:10])}): check or discard them first"
+    raise Unavailable(msg)
+
+
+def _run(cmd, timeout, cwd, stdin_text=None):
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=_worker_env(),
+    )
+    try:
+        out, err = proc.communicate(stdin_text, timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        sensors._kill_group(proc)
+        out, err = sensors.drain(proc)
+        return None, out, err + f"\n[delegate: killed after {timeout}s]"
+    finally:
+        sensors._kill_group(proc)
 
 
 # --- Codex -------------------------------------------------------------------------------------
@@ -156,7 +219,6 @@ def codex(args, cfg):
     workdir = Path(args.dir).resolve()
     run = _run_dir(pool, args.task)
     report, log = run / "report.md", run / "log.txt"
-    base = ["codex", "exec"]
     common = ["-c", f"model_reasoning_effort={effort}", "-o", str(report)]
     if model:
         common = ["-m", model] + common
@@ -171,7 +233,7 @@ def codex(args, cfg):
                 "When done, reply with: the files you changed, the commands you ran and what they "
                 "printed, and anything you could not do."
             )
-            sandbox = "workspace-write"
+            sandbox = "workspace-write"  # Codex keeps .git read-only and the home folder closed
         else:
             prompt = (
                 f"Read the brief at {brief}. Do not edit any file. Return a plan: the approach and "
@@ -180,45 +242,20 @@ def codex(args, cfg):
                 "depend on taste (visual, copy, UX)."
             )
             sandbox = "read-only"
-        cmd = base + ["-C", str(workdir), "-s", sandbox] + common + [prompt]
-        cwd = None
-        timeout = 3600
+        cmd = ["codex", "exec", "-C", str(workdir), "-s", sandbox] + common + [prompt]
+        cwd, timeout = None, 3600
     else:  # review
         target = ["--base", args.base] if args.base else ["--uncommitted"]
-        cmd = base + ["review"] + target + ["-c", "sandbox_mode=read-only"] + common
-        cwd = str(workdir)
-        timeout = 1800
+        cmd = ["codex", "exec", "review"] + target + ["-c", "sandbox_mode=read-only"] + common
+        cwd, timeout = str(workdir), 1800
 
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd)
-    log.write_text(f"$ {' '.join(cmd[:-1] if args.task != 'review' else cmd)}\n{out}\n{err}", encoding="utf-8")
-    ok = report.is_file() and report.stat().st_size > 0
-    if not ok:
-        tail = (out + err)[-4000:]
-        marked = _mark_after_failure(pool, cfg, tail)
-        _finish(pool, args.task, model, cfg, before, started, False, report, {"exit": code})
-        raise Unavailable(
-            f"the run produced no report (exit {code}{', pool marked exhausted' if marked else ''}; log: {log})"
-        )
-    _finish(pool, args.task, model, cfg, before, started, True, report, {"exit": code})
-
-
-def _run(cmd, timeout, cwd):
-    import subprocess
-
-    proc = subprocess.Popen(
-        cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, out, err
-    except subprocess.TimeoutExpired:
-        sensors._kill_group(proc)
-        out, err = proc.communicate()
-        return None, out, err + f"\n[delegate: killed after {timeout}s]"
-    finally:
-        sensors._kill_group(proc)
+    log.write_text(f"$ {' '.join(cmd)}\n\n--- stdout\n{out}\n--- stderr\n{err}", encoding="utf-8")
+    if not (report.is_file() and report.stat().st_size > 0):
+        _failed(pool, args.task, model, cfg, before, started, f"the run produced no report (exit {code})",
+                err[-4000:], run, workdir, {"exit": code})
+    _succeeded(pool, args.task, model, before, started, report, {"exit": code})
 
 
 # --- Antigravity -------------------------------------------------------------------------------
@@ -229,9 +266,10 @@ def _agy_result(path):
     data = store.read_json(path)
     if not isinstance(data, dict):
         return None, "no JSON output"
-    reply = (data.get("response") or "").strip()
+    reply = data.get("response")
+    reply = reply.strip() if isinstance(reply, str) else ""
     if data.get("denied_actions"):
-        names = ", ".join(a.get("action", "?") for a in data["denied_actions"])
+        names = ", ".join(str(a.get("action", "?")) if isinstance(a, dict) else "?" for a in data["denied_actions"])
         return None, f"a tool call was denied ({names}), which ends a headless run"
     if data.get("status") != "SUCCESS":
         return None, f"status {data.get('status')}: {reply[:300]}"
@@ -247,16 +285,20 @@ def agy(args, cfg):
     before = _gate(pool, cfg, "agy")
     run = _run_dir(pool, args.task)
     out_json, err_txt, report = run / "out.json", run / "err.txt", run / "report.md"
+    workdir = None
 
     if args.task == "implement":
         workdir = Path(args.dir).resolve()
-        brief = Path(args.brief).resolve()
-        if not brief.is_file():
+        src = Path(args.brief)
+        if not src.is_file():
             raise SystemExit(f"delegate: no brief at {args.brief}")
+        # The worker reads a copy, so it gets no read access to the folder the brief came from.
+        brief = run / "BRIEF.md"
+        shutil.copyfile(src, brief)
         settings = {
             "permissions": {
-                "allow": [f"read_file({workdir})", f"read_file({brief.parent})", f"write_file({workdir})"],
-                "deny": ["command(*)", f"write_file({workdir / '.git'})"],
+                "allow": [f"read_file({workdir})", f"read_file({brief})", f"write_file({workdir})"],
+                "deny": ["command(*)"] + [f"write_file({workdir / p})" for p in PROTECTED],
             }
         }
         prompt = (
@@ -265,10 +307,7 @@ def agy(args, cfg):
             "would end your run.\n- Read and write only inside the folders named here.\n"
             "When done, reply with the files you changed and anything you could not do."
         )
-        cmd = ["agy", "-p", prompt, "--model", model, "--mode", "accept-edits",
-               "--disable-slash-commands", "--settings", json.dumps(settings)]
-        cwd = str(workdir)
-        timeout = 2400
+        mode, cwd, timeout = "accept-edits", str(workdir), 2400
     else:  # review: everything inlined, no tool at all
         parts = [
             "You review one change. Everything you need is below. Do not call any tool, do not read "
@@ -285,30 +324,29 @@ def agy(args, cfg):
                 raise SystemExit(f"delegate: no file {f}")
             parts.append(f"===== {f} =====\n\n{p.read_text(encoding='utf-8', errors='replace')}")
         prompt = "\n\n".join(parts)
-        if len(prompt) > 400_000:
-            raise SystemExit("delegate: the files are too large to inline (over 400 kB)")
+        if len(prompt) > 1_000_000:
+            raise SystemExit("delegate: the files are too large to inline (over 1 MB)")
         settings = {"toolPermission": "strict", "permissions": {"deny": ["command(*)"]}}
-        cmd = ["agy", "-p", prompt, "--model", model, "--mode", "plan",
-               "--disable-slash-commands", "--settings", json.dumps(settings)]
-        cwd = str(run)  # an empty folder: nothing to find even if a read slipped through
-        timeout = 900
+        mode, cwd, timeout = "plan", str(run), 900  # an empty folder: nothing to find
 
-    cmd += ["--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
+    # The prompt goes through stdin: argv is capped at 128 KiB per argument on Linux.
+    cmd = ["agy", "--model", model, "--mode", mode, "--disable-slash-commands", "--settings",
+           json.dumps(settings), "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
     started = time.time()
-    code, out, err = _run(cmd, timeout, cwd)
+    code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
     out_json.write_text(out, encoding="utf-8")
     err_txt.write_text(err, encoding="utf-8")
     reply, problem = _agy_result(out_json)
-    data = store.read_json(out_json) or {}
+    data = store.read_json(out_json)
     tokens = (data.get("usage") or {}).get("total_tokens") if isinstance(data, dict) else None
     if problem:
-        marked = _mark_after_failure(pool, cfg, err[-4000:] + (problem or ""))
-        _finish(pool, args.task, model, cfg, before, started, False, report, {"exit": code, "tokens": tokens})
-        raise Unavailable(
-            f"{problem}{' (pool marked exhausted)' if marked else ''}; output in {run}"
-        )
+        status_text = problem if problem.startswith("status ") else ""
+        _failed(pool, args.task, model, cfg, before, started, problem, err[-4000:] + status_text, run, workdir,
+                {"exit": code, "tokens": tokens})
+    if DENY_NOTICE in reply:
+        _say("warning: the worker hit a protected path and skipped that write; check the diff")
     report.write_text(reply + "\n", encoding="utf-8")
-    _finish(pool, args.task, model, cfg, before, started, True, report, {"exit": code, "tokens": tokens})
+    _succeeded(pool, args.task, model, before, started, report, {"exit": code, "tokens": tokens})
 
 
 # --- CLI ---------------------------------------------------------------------------------------
@@ -349,14 +387,22 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    cfg = policy.load_config()
-    _prune_runs()
     try:
+        cfg = policy.load_config()
+        _prune_runs()
         if args.worker == "codex":
             codex(args, cfg)
         else:
             agy(args, cfg)
     except Unavailable as exc:
         _say(f"{exc}. Use the fallback row.")
+        return UNAVAILABLE
+    except SystemExit as exc:
+        if isinstance(exc.code, str):  # a usage error such as a missing brief
+            print(exc.code, file=sys.stderr)
+            return 2
+        raise
+    except Exception:  # the fallback contract holds for bugs too
+        _say("unexpected error, use the fallback row:\n" + traceback.format_exc(limit=5))
         return UNAVAILABLE
     return 0

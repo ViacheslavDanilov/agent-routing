@@ -62,15 +62,32 @@ def load_config():
 
 
 def projected(window, now, floor):
-    """Used % at the window's reset if spending continues at the average pace so far."""
+    """Used % at the window's reset if spending continues at the average pace so far.
+
+    None when the window has usage but no reset time: there is no pace to speak of.
+    """
     used = window["used"]
     resets = window.get("resets_at")
     if not resets:
+        if used > 0:
+            return None
         elapsed = floor
     else:
         elapsed = 1 - (resets - now) / window["length"]
         elapsed = min(max(elapsed, floor), 1.0)
     return used / elapsed
+
+
+def _cleared_by_reading(mark, reading, cfg):
+    """A fresh vendor reading taken after the mark, with no limit flag and no full window,
+    beats the mark: the owner may have used a free reset, or the limit lifted early."""
+    if reading.get("status") != "ok" or reading.get("observed_at", 0) <= mark.get("set_at", 0):
+        return False
+    flags = reading.get("flags") or {}
+    if flags.get("ordinary_usage_allowed") is False or flags.get("limit_reached") or flags.get("spend_control_reached"):
+        return False
+    limit = cfg["thresholds"]["exhausted_used"]
+    return all(w["used"] < limit for w in reading.get("windows", []))
 
 
 def pool_state(reading, cfg, marks, now=None):
@@ -80,6 +97,8 @@ def pool_state(reading, cfg, marks, now=None):
     if pool in cfg.get("disabled", []):
         return "unavailable", ["disabled in config"]
     mark = marks.get(pool)
+    if mark and _cleared_by_reading(mark, reading, cfg):
+        mark = None
     if mark:
         mins = int((mark["until"] - now) / 60)
         return "exhausted", [f"hit its limit ({mark.get('reason', '?')}), retry in {mins} min"]
@@ -144,18 +163,33 @@ def _external_order(st, pools):
     return sorted(usable, key=lambda p: ORDER.index(st[p][0]))
 
 
+REVIEW_CMD = {
+    "codex": "`delegate codex review --base <base>`",
+    "agy-gemini": "`delegate agy review <diff> BRIEF.md`",
+}
+HIGH_RISK = "on a high-risk path the project's Claude reviewer still runs; if it cannot, hold the merge"
+
+
+def _chain(options, last):
+    return ", else ".join(options + [last])
+
+
 def route(st, cfg):
-    """The worker for each kind of work, given pool states. Kinds follow the kit's role table."""
+    """The worker for each kind of work, given pool states. Kinds follow the kit's role table.
+
+    Each entry lists its options in order, so after an exit 3 the session takes the next one
+    instead of asking again.
+    """
     orch = st[cfg["orchestrator"]][0]
     m = cfg["models"]
-    workers = {
-        "codex": "Codex: `delegate codex implement BRIEF.md`",
-        "agy-gemini": f"Gemini via Antigravity: `delegate agy implement BRIEF.md` ({m['agy_implement']})",
+    impl_cmd = {
+        "codex": "Codex `delegate codex implement BRIEF.md`",
+        "agy-gemini": f"Gemini `delegate agy implement BRIEF.md` ({m['agy_implement']})",
     }
     impl = _external_order(st, ["codex", "agy-gemini"])
-    review_lens = _external_order(st, ["codex", "agy-gemini"])
-    second = _external_order(st, ["agy-gemini", "codex"])
+    lenses = _external_order(st, ["codex", "agy-gemini"])
     taste_reserve = st["agy-claude"][0] in USABLE
+    claude_can_run = orch not in ("exhausted",)
 
     r = {}
     if orch == "surplus":
@@ -163,43 +197,38 @@ def route(st, cfg):
         r["taste"] = "crafter at xhigh"
         r["plan"] = "planner at xhigh; Fable for a foundational decision"
         r["review"] = "reviewer on Opus at xhigh on every pass, not only risky paths"
-    elif orch == "normal" or orch == "unavailable":
+    elif orch in ("normal", "unavailable"):
         r["implement"] = "the session (Claude), as the project table says"
         r["taste"] = "crafter, as the project table says"
         r["plan"] = "planner, as the project table says"
         r["review"] = "reviewer, as the project table says"
     elif orch == "economy":
-        r["implement"] = workers[impl[0]] if impl else "the session (Claude): no other pool is usable"
+        r["implement"] = _chain([impl_cmd[p] for p in impl], "the session (Claude)")
         r["taste"] = "crafter on Sonnet at high, not xhigh"
         r["plan"] = "planner on Opus at high, only for a structural change"
-        r["review"] = "reviewer on Sonnet at high; Opus only on a high-risk path"
+        r["review"] = f"reviewer on Sonnet at high; {HIGH_RISK.replace('still runs', 'runs on Opus')}"
     else:  # critical or exhausted
-        r["implement"] = workers[impl[0]] if impl else "stop and tell the owner: no pool can implement"
+        stop = "stop and tell the owner: no pool can do it"
+        r["implement"] = _chain([impl_cmd[p] for p in impl], stop)
         r["taste"] = (
-            f"Claude via Antigravity: `delegate agy implement BRIEF.md --model {m['agy_taste']}` (small pool)"
+            f"Claude via Antigravity `delegate agy implement BRIEF.md --model {m['agy_taste']}` (small pool)"
             if taste_reserve
             else "pause taste work and tell the owner"
         )
-        codex_ok = st["codex"][0] in USABLE
-        r["plan"] = (
-            "Codex at xhigh, read-only (`delegate codex plan BRIEF.md --effort xhigh`); the session checks it"
-            if codex_ok
-            else "planner on Opus at high, only for a structural change: no other pool can plan"
+        plan_opts = ["Codex read-only `delegate codex plan BRIEF.md --effort xhigh`"] if "codex" in impl else []
+        r["plan"] = _chain(plan_opts, "planner on Opus at high" if claude_can_run else stop)
+        review_opts = [REVIEW_CMD[p] for p in lenses]
+        r["review"] = _chain(review_opts, "reviewer on Sonnet at high" if claude_can_run else stop) + (
+            f"; the session judges the findings; {HIGH_RISK}"
         )
-        if codex_ok:
-            r["review"] = "`delegate codex review <base>`; the session only judges the findings"
-        elif st["agy-gemini"][0] in USABLE:
-            r["review"] = "`delegate agy review <diff> BRIEF.md`; the session only judges the findings"
-        else:
-            r["review"] = "reviewer on Sonnet at high: no other pool can review"
 
-    lens_map = {"codex": "`delegate codex review <base>`", "agy-gemini": "`delegate agy review <files>`"}
-    r["bug_hunt"] = lens_map[review_lens[0]] if review_lens else "/code-review in a fresh subagent"
-    r["second_opinion"] = (
-        {"agy-gemini": "`delegate agy review <files>`", "codex": "`delegate codex review <base>`"}[second[0]]
-        if second
-        else "not run: record it as not run"
-    )
+    r["bug_hunt"] = _chain([REVIEW_CMD[p] for p in lenses], "/code-review in a fresh subagent")
+    # A second opinion comes from a family that did not write the code. When the code came
+    # from a delegated worker, that worker's pool is skipped.
+    second = [p for p in _external_order(st, ["agy-gemini", "codex"])]
+    r["second_opinion"] = _chain(
+        [REVIEW_CMD[p] for p in second], "not run: record it as not run"
+    ) + "; skip the pool whose worker wrote the change"
     r["run"] = "runner on Haiku" if orch not in ("critical", "exhausted") else "run commands in Bash yourself"
     return r
 

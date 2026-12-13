@@ -50,7 +50,8 @@ def cmd_status(args):
     for pool, r in readings.items():
         w = {x["name"]: x for x in r.get("windows", [])}
         five, week = w.get("5h"), w.get("7d")
-        pace = "%.0f%%" % policy.projected(week, now, floor) if week else "-"
+        proj = policy.projected(week, now, floor) if week else None
+        pace = "%.0f%%" % proj if proj is not None else "-"
         five_used = "%.0f%%" % five["used"] if five else "-"
         week_used = "%.0f%%" % week["used"] if week else "-"
         five_reset = _fmt_reset(five.get("resets_at") if five else None, now)
@@ -132,7 +133,8 @@ def cmd_hook(args):
         cfg = policy.load_config()
         max_age = cfg["max_age_minutes"] * 60
         age = sensors.cache_age()
-        if name == "SessionStart" and (age is None or age > cfg["refresh_minutes"] * 60):
+        if name == "SessionStart" and (age is None or age > max_age):
+            # Block only when there is nothing usable to show; otherwise refresh in the background.
             with store.try_lock("refresh") as held:
                 if held:
                     sensors.refresh(max_age, timeout=12)  # the hook's own limit is 30 s

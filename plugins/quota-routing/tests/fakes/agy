@@ -3,7 +3,8 @@
 
 AGENT_QUOTA_FAKE_AGY_USED    "gemini5h,gemini7d,claude5h,claude7d" used percents (default "3,2,9,4")
 AGENT_QUOTA_FAKE_AGY_USAGE   "ok" | "fail"
-AGENT_QUOTA_FAKE_AGY_RUN     "ok" | "denied" | "empty" | "quota"
+AGENT_QUOTA_FAKE_AGY_RUN     "ok" | "denied" | "empty" | "quota" | "hard_deny"
+AGENT_QUOTA_FAKE_AGY_PROMPT  file to write the prompt (read from stdin) to
 AGENT_QUOTA_FAKE_AGY_TRACE   file to append each argv to
 """
 import json
@@ -40,9 +41,13 @@ if args[:1] == ["usage"]:
     print(json.dumps({"status": "SUCCESS", "response": "", "command": {"name": "usage", "data": {"groups": groups}}}))
     sys.exit(0)
 
-if "-p" in args:
+if "--output-format" in args:
     mode = os.environ.get("AGENT_QUOTA_FAKE_AGY_RUN", "ok")
-    prompt = args[args.index("-p") + 1]
+    prompt = args[args.index("-p") + 1] if "-p" in args else sys.stdin.read()
+    dump = os.environ.get("AGENT_QUOTA_FAKE_AGY_PROMPT")
+    if dump:
+        with open(dump, "w") as fh:
+            fh.write(prompt)
     base = {"status": "SUCCESS", "usage": {"total_tokens": 1234}, "denied_actions": None}
     if mode == "ok":
         base["response"] = f"Done. Prompt had {len(prompt)} chars."
@@ -51,6 +56,8 @@ if "-p" in args:
         base["denied_actions"] = [{"action": "command", "display_name": "Run"}]
     elif mode == "empty":
         base["response"] = ""
+    elif mode == "hard_deny":
+        base["response"] = "I could not write .git/x: Permission denied. Matches user-configured deny rule."
     elif mode == "quota":
         base = {"status": "ERROR", "response": "RESOURCE_EXHAUSTED: quota exceeded"}
     print(json.dumps(base))

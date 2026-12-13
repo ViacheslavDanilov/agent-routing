@@ -51,12 +51,17 @@ Opus on Google's quota and is small, so it is a reserve, not a workhorse).
    acceptance criteria, the check command and its expected output. After the job, the session
    runs the check itself, reads the whole diff, and commits. A worker never commits or pushes.
 5. **Exit 3 means fall back, not retry.** `delegate` exits 3 when the worker is missing, out of
-   quota, signed out, or produced nothing. Take the next option in the route; if a lens has no
-   option left, record it as not run. Never redo a second opinion with the same model family
-   that wrote the code.
-6. **Do not switch the session's model mid-task.** Routing moves work to workers. The session
+   quota, signed out, or produced nothing; each route lists its options in order. Take the
+   next one; if a lens has no option left, record it as not run. If the message says the tree
+   has changes from the failed run, look at them and discard or keep them before the next
+   worker starts. Never redo a second opinion with the same model family that wrote the code.
+   Every failure exits 3, a missing brief or a bad argument exits 2.
+6. **High-risk paths keep their Claude review.** An external review adds to the project's
+   Claude reviewer on a high-risk path; it never replaces it. If that reviewer cannot run, the
+   change waits: hold the merge and tell the owner.
+7. **Do not switch the session's model mid-task.** Routing moves work to workers. The session
    itself keeps its model; a different model is a new session with `BRIEF.md` and `STATUS.md`.
-7. **Say what you routed.** In `STATUS.md` and the final summary, name the worker each step ran
+8. **Say what you routed.** In `STATUS.md` and the final summary, name the worker each step ran
    on, and any step that fell back.
 
 ## delegate
@@ -72,7 +77,12 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - It prints the report path on stdout and the quota the run used on stderr. Read the report.
 - Antigravity has no shell: give it the diff and the brief as files (`git diff main... >
 "$SCRATCH/diff.patch"`), and never ask it to run a check.
-- One denied tool call ends an Antigravity run. `delegate` reports that as exit 3.
+- A tool call that needs approval (a command, a read outside the allowed folders) ends an
+  Antigravity run: exit 3. A write to a protected path (`.git`, `.claude`, `.agents`,
+  `.github`, `AGENTS.md`, `.env` and similar) is refused without ending the run; `delegate`
+  warns, and the diff shows what is missing.
+- Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
+  still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after,
   so the cost of a job can be measured.
 - `agent-quota clear <pool>` forgets an `exhausted` mark once you know the pool is back.

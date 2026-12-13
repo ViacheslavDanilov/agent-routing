@@ -68,6 +68,21 @@ def _kill_group(proc):
         pass
 
 
+def drain(proc, timeout=5):
+    """Collect what a killed process left in its pipes, without waiting on a grandchild
+    that escaped the process group and still holds them open."""
+    try:
+        return proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe:
+                    pipe.close()
+            except OSError:
+                pass
+        return "", "[output abandoned: a child kept the pipes open]"
+
+
 def run_cmd(args, timeout, stdin_text=None):
     """Run a command in its own process group. Returns (returncode or None on timeout, out, err)."""
     proc = subprocess.Popen(
@@ -84,7 +99,7 @@ def run_cmd(args, timeout, stdin_text=None):
         return proc.returncode, out, err
     except subprocess.TimeoutExpired:
         _kill_group(proc)
-        out, err = proc.communicate()
+        out, err = drain(proc)
         return None, out, err
     finally:
         _kill_group(proc)
@@ -186,17 +201,20 @@ def _codex_exchange(timeout):
         send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
               "params": {"clientInfo": {"name": "agent-quota", "version": "0.1"}}})
         for msg in messages():
-            if not isinstance(msg, dict):
+            if not isinstance(msg, dict) or "method" in msg:  # notifications and server requests
                 continue
             if msg.get("id") == 1:
                 if "error" in msg:
-                    raise RuntimeError(f"initialize failed: {msg['error'].get('message', '?')}")
+                    raise RuntimeError(f"initialize failed: {_err_text(msg['error'])}")
                 send({"jsonrpc": "2.0", "method": "initialized"})
                 send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
             elif msg.get("id") == 2:
                 if "error" in msg:
-                    raise RuntimeError(f"rateLimits/read failed: {msg['error'].get('message', '?')}")
-                return msg["result"]
+                    raise RuntimeError(f"rateLimits/read failed: {_err_text(msg['error'])}")
+                result = msg.get("result")
+                if not isinstance(result, dict):
+                    raise RuntimeError("rateLimits/read returned no result object")
+                return result
         raise RuntimeError("codex app-server gave no answer")
     finally:
         try:
@@ -204,8 +222,15 @@ def _codex_exchange(timeout):
         except OSError:
             pass
         _kill_group(proc)
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         proc.stdout.close()
+
+
+def _err_text(err):
+    return str(err.get("message", "?")) if isinstance(err, dict) else str(err)[:200]
 
 
 def parse_codex(result, now=None):
@@ -243,8 +268,8 @@ def read_codex(timeout=20, now=None):
     try:
         result = _codex_exchange(timeout)
         windows, flags = parse_codex(result, now)
-    except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
-        return _reading("codex", "unknown", reason=str(exc)[:200])
+    except Exception as exc:  # fail closed on anything, expected or not
+        return _reading("codex", "unknown", reason=f"{type(exc).__name__}: {exc}"[:200])
     return _reading("codex", "ok", windows=windows, flags=flags)
 
 
@@ -298,8 +323,8 @@ def read_agy(timeout=30, now=None):
         if data.get("status") != "SUCCESS":
             raise ValueError(f"status {data.get('status')}")
         found = parse_agy(data, now)
-    except (ValueError, KeyError, TypeError) as exc:
-        return {p: _reading(p, "unknown", reason=f"agy usage: {exc}"[:200]) for p in pools}
+    except Exception as exc:  # fail closed on anything, expected or not
+        return {p: _reading(p, "unknown", reason=f"agy usage: {type(exc).__name__}: {exc}"[:200]) for p in pools}
     for p in pools:
         found.setdefault(p, _reading(p, "unknown", reason="pool not in agy usage"))
     return found
@@ -350,7 +375,11 @@ def collect(max_age_s, cached_only=False, now=None):
             r["windows"] = [
                 _window(w["name"], w["used"], w.get("resets_at"), w["length"], now) for w in r.get("windows", [])
             ]
-        except (KeyError, TypeError, ValueError) as exc:
+            if any(w.get("rolled_over") for w in r["windows"]):
+                # A limit flag read before the reset no longer holds.
+                r["flags"] = {k: v for k, v in (r.get("flags") or {}).items()
+                              if k not in ("ordinary_usage_allowed", "limit_reached", "spend_control_reached")}
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
             r = _reading(pool, "unknown", reason=f"bad cached reading: {exc}")
         readings[pool] = r
     return readings

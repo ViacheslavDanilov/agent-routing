@@ -73,8 +73,11 @@ rules and the limits stay as the project writes them.
 - **A lapsed plan drops out by itself.** A CLI that is missing, signed out or unreadable makes
   its pool `unavailable`, and the route takes the next option. Nothing in the project changes.
 - **Workers never commit.** `delegate` runs Codex in its sandbox (`workspace-write` for an
-  implementation, `read-only` for a plan or review), and Antigravity with no shell and writes
-  allowed only in the working tree. The orchestrator runs the check, reads the diff and commits.
+  implementation, `read-only` for a plan or review; `.git` stays read-only, checked live), and
+  Antigravity with no shell, writes allowed only in the working tree, and none to `.git`,
+  agent rules, CI or secrets. The orchestrator runs the check, reads the diff and commits.
+- **High-risk paths keep their Claude review.** An external review adds to it and never
+  replaces it. If the Claude reviewer cannot run, the merge waits.
 - **Exit 3 means fall back.** A lens with no option left is recorded as not run, never quietly
   redone by the model family that wrote the code.
 

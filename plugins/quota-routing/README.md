@@ -61,7 +61,7 @@ projects to about 190%: `economy`.
    ```bash
    # agent-quota: share Claude's rate limits with the quota-routing plugin
    if printf '%s' "$input" | jq -e '.rate_limits.five_hour or .rate_limits.seven_day' >/dev/null 2>&1; then
-       aq_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agent-quota"
+       aq_dir="${AGENT_QUOTA_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-quota}"
        mkdir -p "$aq_dir" && printf '%s' "$input" | jq -c '{at: (now | floor), rate_limits}' \
            > "$aq_dir/claude.json.$$" 2>/dev/null && mv -f "$aq_dir/claude.json.$$" "$aq_dir/claude.json"
    fi

@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from quota_routing import cli, delegate, policy, sensors, store  # noqa: E402
 
+REAL_SPAWN = cli._spawn_refresh
 FIX = ROOT / "tests" / "fixtures"
 FAKES = ROOT / "tests" / "fakes"
 DAY = 86400
@@ -94,6 +95,14 @@ class ParseAgy(Isolated):
         with self.assertRaises(ValueError):
             sensors.parse_agy(data, 1797200000)
 
+    def test_wrong_types_fail_closed(self):
+        for bad in ({}, {"command": None}, {"command": {"data": {"groups": ["x"]}}},
+                    {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [1]}]}}}):
+            bad = dict(bad, status="SUCCESS") if isinstance(bad, dict) else bad
+            with mock.patch.object(sensors, "run_cmd", return_value=(0, json.dumps(bad), "")):
+                out = sensors.read_agy()
+            self.assertEqual({r["status"] for r in out.values()}, {"unknown"}, bad)
+
     def test_cli_failure_makes_both_pools_unknown(self):
         os.environ["AGENT_QUOTA_FAKE_AGY_USAGE"] = "fail"
         out = sensors.read_agy()
@@ -137,6 +146,19 @@ class ParseCodex(Isolated):
         r = sensors.read_codex(timeout=10)
         self.assertEqual(r["status"], "unknown")
         self.assertIn("not logged in", r["reason"])
+
+    def test_null_result_and_server_requests_are_unknown_not_a_crash(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_RPC"] = "null"
+        self.assertEqual(sensors.read_codex(timeout=10)["status"], "unknown")
+        os.environ["AGENT_QUOTA_FAKE_CODEX_RPC"] = "error_string"
+        r = sensors.read_codex(timeout=10)
+        self.assertEqual(r["status"], "unknown")
+        self.assertIn("boom", r["reason"])
+
+    def test_wrong_types_fail_closed(self):
+        for bad in (None, [], {"rateLimits": []}, {"rateLimits": {"primary": "x"}}):
+            with mock.patch.object(sensors, "_codex_exchange", return_value=bad):
+                self.assertEqual(sensors.read_codex()["status"], "unknown", bad)
 
     def test_hang_times_out(self):
         os.environ["AGENT_QUOTA_FAKE_CODEX_RPC"] = "hang"
@@ -222,12 +244,35 @@ class States(Isolated):
 
     def test_mark_wins(self):
         r = self.reading("codex", [self.window("7d", 1, 5 * DAY)])
-        marks = {"codex": {"until": time.time() + 600, "reason": "test"}}
+        marks = {"codex": {"until": time.time() + 600, "reason": "test", "set_at": time.time() + 1}}
         self.assertEqual(policy.pool_state(r, self.cfg, marks)[0], "exhausted")
 
     def test_unknown_and_missing_are_unavailable(self):
         self.assertEqual(self.state("codex", [], status="unknown"), "unavailable")
         self.assertEqual(self.state("codex", [], status="missing"), "unavailable")
+
+    def test_fresh_reading_after_a_mark_clears_it(self):
+        r = self.reading("codex", [self.window("5h", 5, 3600), self.window("7d", 10, 5 * DAY)])
+        mark = {"until": time.time() + 3600, "reason": "x", "set_at": r["observed_at"] - 60}
+        self.assertEqual(policy.pool_state(r, self.cfg, {"codex": mark})[0], "surplus")
+        mark["set_at"] = r["observed_at"] + 1  # the reading predates the mark
+        self.assertEqual(policy.pool_state(r, self.cfg, {"codex": mark})[0], "exhausted")
+        r["status"] = "stale"
+        mark["set_at"] = 0
+        self.assertEqual(policy.pool_state(r, self.cfg, {"codex": mark})[0], "exhausted")
+
+    def test_usage_without_reset_has_no_pace(self):
+        w = {"name": "7d", "used": 30, "resets_at": None, "length": sensors.SEVEN_DAYS}
+        self.assertIsNone(policy.projected(w, time.time(), 0.25))
+        self.assertEqual(self.state("claude", [w]), "normal")
+
+    def test_rolled_over_cache_drops_stale_limit_flags(self):
+        past = time.time() - 60
+        r = self.reading("codex", [{"name": "5h", "used": 100, "resets_at": past, "length": sensors.FIVE_HOURS}],
+                         flags={"ordinary_usage_allowed": False, "limit_reached": "primary"})
+        store.write_json(sensors.readings_path(), {"at": int(time.time()), "readings": {"codex": r}})
+        got = sensors.collect(1800, cached_only=True)["codex"]
+        self.assertNotEqual(policy.pool_state(got, self.cfg, {})[0], "exhausted")
 
     def test_disabled_in_config(self):
         cfg = dict(self.cfg, disabled=["codex"])
@@ -288,13 +333,37 @@ class Routes(Isolated):
         self.assertNotIn("codex", r["plan"])
         self.assertIn("agy review", r["review"])
         r = policy.route(self.st("critical", codex="unavailable", gemini="exhausted"), self.cfg)
-        self.assertIn("Sonnet", r["review"])
+        self.assertIn("reviewer on Sonnet", r["review"])
 
     def test_corrupt_cache_reads_unknown(self):
         store.write_json(sensors.readings_path(), {"at": int(time.time()), "readings": {
             "codex": {"pool": "codex", "status": "ok", "observed_at": int(time.time()),
                       "windows": [{"name": "5h", "used": "lots"}]}}})
         self.assertEqual(sensors.collect(1800, cached_only=True)["codex"]["status"], "unknown")
+
+    def test_review_commands_are_runnable_as_printed(self):
+        for orch in ("economy", "critical"):
+            r = policy.route(self.st(orch, codex="surplus"), self.cfg)
+            for kind in ("review", "bug_hunt", "second_opinion"):
+                self.assertNotIn("codex review <base>", r[kind])
+            self.assertIn("codex review --base <base>", r["bug_hunt"])
+
+    def test_external_review_never_replaces_a_high_risk_claude_review(self):
+        r = policy.route(self.st("critical", codex="surplus"), self.cfg)
+        self.assertIn("high-risk path", r["review"])
+        self.assertIn("hold the merge", r["review"])
+
+    def test_routes_list_the_fallback_chain(self):
+        r = policy.route(self.st("economy", codex="surplus", gemini="normal"), self.cfg)
+        self.assertLess(r["implement"].index("codex implement"), r["implement"].index("agy implement"))
+        self.assertTrue(r["implement"].endswith("the session (Claude)"))
+
+    def test_exhausted_claude_is_never_prescribed(self):
+        r = policy.route(self.st("exhausted", codex="unavailable", gemini="unavailable"), self.cfg)
+        for kind in ("plan", "review"):
+            self.assertNotIn("Opus", r[kind])
+            self.assertNotIn("Sonnet", r[kind])
+            self.assertIn("stop", r[kind])
 
     def test_unknown_orchestrator_keeps_the_table(self):
         r = policy.route(self.st("unavailable"), self.cfg)
@@ -338,6 +407,27 @@ class Hook(Isolated):
             self.assertIsNone(self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s2"}))
         errors = (store.state_dir() / "errors.jsonl").read_text()
         self.assertIn("boom", errors)
+
+    def test_session_start_without_cache_reads_now(self):
+        out = self.run_hook({"hook_event_name": "SessionStart", "session_id": "s4"})
+        self.assertIn("codex SURPLUS", out["hookSpecificOutput"]["additionalContext"])
+        self.spawned.assert_not_called()
+
+    def test_prompt_with_an_old_cache_refreshes_in_the_background(self):
+        self.seed_cache()
+        cache = store.read_json(sensors.readings_path())
+        cache["at"] -= 3600
+        store.write_json(sensors.readings_path(), cache)
+        self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s5"})
+        self.spawned.assert_called_once()
+
+    def test_spawn_refresh_runs_the_real_entry_point(self):
+        entry = str(ROOT / "bin" / "agent-quota")
+        with mock.patch.object(cli.subprocess, "Popen") as popen, mock.patch.object(sys, "argv", [entry, "hook"]):
+            REAL_SPAWN()
+        cmd = popen.call_args[0][0]
+        self.assertEqual(cmd, [sys.executable, "-I", entry, "refresh"])
+        self.assertTrue(popen.call_args[1]["start_new_session"])
 
     def test_hook_cli_end_to_end_is_fast_with_a_fresh_cache(self):
         self.seed_cache()
@@ -422,19 +512,87 @@ class Delegate(Isolated):
         self.assertEqual(code, 3)
         self.assertEqual(self.calls('"exec"'), [])
 
+    def test_disabled_pool_never_starts_even_when_the_probe_fails(self):
+        Path(os.environ["AGENT_QUOTA_CONFIG"]).write_text(json.dumps({"disabled": ["codex"]}))
+        os.environ["AGENT_QUOTA_FAKE_CODEX_RPC"] = "error"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("disabled", err)
+        self.assertEqual(self.calls('"exec"'), [])
+
     def test_missing_cli_exits_3(self):
         os.environ["PATH"] = "/usr/bin:/bin"
         code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 3)
         self.assertIn("not installed", err)
 
+    def test_limit_words_in_the_transcript_do_not_park_the_pool(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "transcript"
+        code, _, _ = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertNotIn("codex", store.active_marks())
+
+    def test_failed_implement_reports_a_dirty_tree(self):
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "dirty"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("touched.txt", err)
+        self.assertIn("discard", err)
+
+    def test_mark_after_flag_only_limit_lasts_until_the_short_window(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_USED"] = "100,40"
+        self.assertTrue(delegate._mark_after_failure("codex", self.cfg, ""))
+        until = store.active_marks()["codex"]["until"]
+        self.assertLess(until - time.time(), 2 * 3600)
+
+    def test_unexpected_error_still_exits_3(self):
+        with mock.patch.object(delegate, "_gate", side_effect=RuntimeError("bug")):
+            code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("bug", err)
+
+    def test_missing_brief_is_a_usage_error(self):
+        code, _, _ = self.run_delegate("codex", "implement", str(self.dir / "nope.md"), "--dir", str(self.repo))
+        self.assertEqual(code, 2)
+
+    def test_worker_env_drops_api_keys(self):
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "x", "GEMINI_API_KEY": "y", "HOME_X": "keep"}):
+            env = delegate._worker_env()
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("GEMINI_API_KEY", env)
+        self.assertIn("HOME_X", env)
+
+    def test_agy_hard_deny_is_a_warning_not_a_failure(self):
+        os.environ["AGENT_QUOTA_FAKE_AGY_RUN"] = "hard_deny"
+        code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0)
+        self.assertIn("protected path", err)
+
+    def test_agy_large_review_goes_through_stdin(self):
+        big = self.dir / "big.patch"
+        big.write_text("+x\n" * 100_000)  # 300 kB, over Linux's 128 KiB argv limit
+        dump = self.dir / "prompt.txt"
+        os.environ["AGENT_QUOTA_FAKE_AGY_PROMPT"] = str(dump)
+        code, _, err = self.run_delegate("agy", "review", str(big))
+        self.assertEqual(code, 0, err)
+        self.assertGreater(dump.stat().st_size, 300_000)
+        call = self.calls("--output-format")[0]
+        self.assertNotIn("-p", call)
+
     def test_agy_implement_success_and_permissions(self):
         code, out, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 0, err)
-        call = self.calls('"-p"')[0]
+        call = self.calls("--output-format")[0]
         settings = json.loads(call[call.index("--settings") + 1])
         self.assertIn("command(*)", settings["permissions"]["deny"])
-        self.assertIn(f"write_file({self.repo.resolve() / '.git'})", settings["permissions"]["deny"])
+        deny = settings["permissions"]["deny"]
+        for protected in (".git", ".claude", ".agents", ".github", "AGENTS.md", "CLAUDE.md", ".env"):
+            self.assertIn(f"write_file({self.repo.resolve() / protected})", deny)
+        self.assertNotIn(f"write_file({self.repo.resolve()})", deny)
+        allow = settings["permissions"]["allow"]
+        self.assertNotIn(f"read_file({self.repo.resolve()})", [a for a in allow if "BRIEF" in a])
+        self.assertTrue(any(a.startswith("read_file(") and a.endswith("BRIEF.md)") and "runs" in a for a in allow))
         self.assertEqual(call[call.index("--mode") + 1], "accept-edits")
         self.assertEqual(call[call.index("--model") + 1], "gemini-4-neon-high")
         self.assertTrue(Path(out).read_text().startswith("Done"))
@@ -457,10 +615,12 @@ class Delegate(Isolated):
     def test_agy_review_inlines_files_and_allows_no_tools(self):
         diff = self.dir / "diff.patch"
         diff.write_text("--- a\n+++ b\n")
+        dump = self.dir / "prompt.txt"
+        os.environ["AGENT_QUOTA_FAKE_AGY_PROMPT"] = str(dump)
         code, out, err = self.run_delegate("agy", "review", str(diff), str(self.brief))
         self.assertEqual(code, 0, err)
-        call = self.calls('"-p"')[0]
-        prompt = call[call.index("-p") + 1]
+        call = self.calls("--output-format")[0]
+        prompt = dump.read_text()
         self.assertIn("+++ b", prompt)
         self.assertIn("Goal: add mul()", prompt)
         settings = json.loads(call[call.index("--settings") + 1])
