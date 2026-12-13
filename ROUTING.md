@@ -86,8 +86,9 @@ numbers, and what one job cost on each worker. Its skill has the full rules.
 
 Pitfalls the plugin already handles, kept here so a project copy does not find them again:
 
-- One denied tool call ends a headless Antigravity run, and it still exits 0. Check the
-  report, not the exit code. Codex can also exit 0 after an error.
+- In a headless Antigravity run, an action that needs approval ends the run, and it still
+  exits 0. An action a deny rule matches is refused and the run goes on. Check the report and
+  the diff, not the exit code. Codex can also exit 0 after an error.
 - Antigravity's `toolPermission: strict` ignores allow rules. Use it only for a review with
   everything inlined; an implementation needs allow rules for the working tree.
 - An allowed shell command can still write (`git log --output=<file>`). Give the Antigravity

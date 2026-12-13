@@ -81,6 +81,8 @@ def projected(window, now, floor):
 def _cleared_by_reading(mark, reading, cfg):
     """A fresh vendor reading taken after the mark, with no limit flag and no full window,
     beats the mark: the owner may have used a free reset, or the limit lifted early."""
+    if mark.get("source") == "error":
+        return False  # the reading never showed this limit, so it cannot clear it
     if reading.get("status") != "ok" or reading.get("observed_at", 0) <= mark.get("set_at", 0):
         return False
     flags = reading.get("flags") or {}

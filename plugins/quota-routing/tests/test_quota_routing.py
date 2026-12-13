@@ -261,6 +261,20 @@ class States(Isolated):
         mark["set_at"] = 0
         self.assertEqual(policy.pool_state(r, self.cfg, {"codex": mark})[0], "exhausted")
 
+    def test_error_marks_are_not_cleared_by_a_clean_reading(self):
+        r = self.reading("codex", [self.window("5h", 5, 3600), self.window("7d", 10, 5 * DAY)])
+        mark = {"until": time.time() + 1800, "reason": "x", "set_at": r["observed_at"] - 60, "source": "error"}
+        self.assertEqual(policy.pool_state(r, self.cfg, {"codex": mark})[0], "exhausted")
+
+    def test_one_rolled_window_keeps_the_limit_flags(self):
+        past = time.time() - 60
+        r = self.reading("codex", [{"name": "5h", "used": 50, "resets_at": past, "length": sensors.FIVE_HOURS},
+                                   self.window("7d", 96, 3 * DAY)],
+                         flags={"limit_reached": "secondary", "spend_control_reached": True})
+        store.write_json(sensors.readings_path(), {"at": int(time.time()), "readings": {"codex": r}})
+        got = sensors.collect(1800, cached_only=True)["codex"]
+        self.assertEqual(policy.pool_state(got, self.cfg, {})[0], "exhausted")
+
     def test_usage_without_reset_has_no_pace(self):
         w = {"name": "7d", "used": 30, "resets_at": None, "length": sensors.SEVEN_DAYS}
         self.assertIsNone(policy.projected(w, time.time(), 0.25))
@@ -594,6 +608,24 @@ class Delegate(Isolated):
         self.assertEqual(code, 3)
         self.assertIn("vendor/lib/CLAUDE.md", err)
 
+    def test_guard_watches_git_internals_but_not_objects(self):
+        self.git_repo()
+        git = self.repo / ".git"
+        before = delegate._tree_state(self.repo)
+        (git / "objects" / "ab").mkdir(parents=True, exist_ok=True)
+        (git / "objects" / "ab" / "cdef").write_bytes(b"blob")
+        (git / "logs").mkdir(exist_ok=True)
+        (git / "logs" / "HEAD").write_text("x\n")
+        self.assertEqual(delegate._guard_violations(self.repo, before), [])
+        (git / "packed-refs").write_text("x refs/heads/main\n")
+        (git / "config.worktree").write_text("[core]\n")
+        (git / "objects" / "info").mkdir(exist_ok=True)
+        (git / "objects" / "info" / "alternates").write_text("/elsewhere\n")
+        bad = delegate._guard_violations(self.repo, before)
+        self.assertIn(".git/packed-refs", bad)
+        self.assertIn(".git/config.worktree", bad)
+        self.assertIn(".git/objects/info/alternates", bad)
+
     def test_guard_allows_a_link_inside_the_tree(self):
         code, _, err = self.guarded("inner_link")
         self.assertEqual(code, 0, err)
@@ -638,7 +670,15 @@ class Delegate(Isolated):
         os.environ["AGENT_QUOTA_FAKE_AGY_RUN"] = "hard_deny"
         code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 0)
-        self.assertIn("protected path", err)
+        self.assertIn("deny rule refused", err)
+
+    def test_error_mark_survives_the_next_gate(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "limit"
+        self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "ok"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("limit error", err)
 
     def test_agy_large_review_goes_through_stdin(self):
         big = self.dir / "big.patch"

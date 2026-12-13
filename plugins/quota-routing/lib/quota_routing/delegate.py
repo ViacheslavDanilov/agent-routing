@@ -109,10 +109,12 @@ def _mark_after_failure(pool, cfg, error_text):
         blocking = [w["resets_at"] for w in reading.get("windows", []) if w.get("resets_at") and w["used"] >= limit]
         if not blocking:  # a vendor flag, no full window: the short window is the likely one
             blocking = [w["resets_at"] for w in reading.get("windows", []) if w.get("resets_at") and w["name"] == "5h"]
-        store.set_mark(pool, min(blocking) if blocking else time.time() + 3600, "vendor reading at the limit")
+        store.set_mark(pool, min(blocking) if blocking else time.time() + 3600, "vendor reading at the limit",
+                       source="reading")
         return True
     if LIMIT_PATTERN.search(error_text or ""):
-        store.set_mark(pool, time.time() + 1800, "the run failed with a limit error")
+        # The vendor reading did not show the limit, so a fresh reading must not clear this mark.
+        store.set_mark(pool, time.time() + 1800, "the run failed with a limit error", source="error")
         return True
     return False
 
@@ -130,8 +132,9 @@ def _dirty(workdir):
 PROTECTED_FOLDED = {p.casefold() for p in PROTECTED}
 
 
-# Inside .git only these can change what git does; objects and logs are left out of the walk.
-GIT_WATCHED = ("config", "hooks", "info", "HEAD", "refs", "modules")
+# Inside any .git folder everything is watched except bulk data that cannot change what git
+# runs: objects (content-addressed) and logs. objects/info stays watched (alternates).
+GIT_SKIPPED = {"logs"}  # objects/ is entered only for objects/info, below
 MAX_HASH_BYTES = 50_000_000
 
 
@@ -166,9 +169,12 @@ def _tree_state(workdir):
     errors = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=errors.append):
         rel_dir = Path(dirpath).relative_to(root)
-        if rel_dir.parts[:1] == (".git",) and len(rel_dir.parts) == 1:
-            dirnames[:] = [d for d in dirnames if d in GIT_WATCHED]
-            filenames = [f for f in filenames if f in GIT_WATCHED]
+        if rel_dir.parts and rel_dir.parts[-1].casefold() == ".git":
+            dirnames[:] = [d for d in dirnames if d.casefold() not in GIT_SKIPPED]
+        elif len(rel_dir.parts) >= 2 and rel_dir.parts[-2].casefold() == ".git" \
+                and rel_dir.parts[-1].casefold() == "objects":
+            dirnames[:] = [d for d in dirnames if d.casefold() == "info"]
+            filenames = []
         for name in dirnames + filenames:
             full = Path(dirpath) / name
             rel = rel_dir / name
@@ -412,8 +418,9 @@ def agy(args, cfg):
         }
         prompt = (
             f"Read the brief at {brief} and implement it in {workdir} by editing files.\n{LIMITS_TEXT}\n"
-            "- Do not run any command, not even a check: the caller runs it. A command is denied and "
-            "would end your run.\n- Read and write only inside the folders named here.\n"
+            "- Do not run any command, not even a check: the caller runs it. Commands are refused.\n"
+            "- Read and write only inside the folders named here. Any other read or write needs an "
+            "approval nobody can give, and ends your run.\n"
             "When done, reply with the files you changed and anything you could not do."
         )
         mode, cwd, timeout = "accept-edits", str(workdir), 2400
@@ -444,10 +451,10 @@ def agy(args, cfg):
     tree_before = _snapshot_tree(workdir) if workdir is not None else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
-    if workdir is not None:
-        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
     out_json.write_text(out, encoding="utf-8")
     err_txt.write_text(err, encoding="utf-8")
+    if workdir is not None:
+        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
     reply, problem = _agy_result(out_json)
     data = store.read_json(out_json)
     tokens = (data.get("usage") or {}).get("total_tokens") if isinstance(data, dict) else None
@@ -456,7 +463,8 @@ def agy(args, cfg):
         _failed(pool, args.task, model, cfg, before, started, problem, err[-4000:] + status_text, run, workdir,
                 {"exit": code, "tokens": tokens})
     if DENY_NOTICE in reply:
-        _say("warning: the worker hit a protected path and skipped that write; check the diff")
+        _say("warning: a deny rule refused one of the worker's actions (a command or a protected path); "
+             "check the diff and the report for what it skipped")
     report.write_text(reply + "\n", encoding="utf-8")
     _succeeded(pool, args.task, model, before, started, report, {"exit": code, "tokens": tokens})
 

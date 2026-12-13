@@ -100,9 +100,9 @@ def active_marks(now: float | None = None) -> dict:
 
 
 @contextlib.contextmanager
-def _marks_lock():
-    """A blocking lock around a read-modify-write of marks.json."""
-    with open(state_dir() / "marks.lock", "a+") as fh:
+def locked(name: str):
+    """A blocking lock for a short read-modify-write."""
+    with open(state_dir() / f"{name}.lock", "a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -110,10 +110,16 @@ def _marks_lock():
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def set_mark(pool: str, until: float, reason: str) -> None:
+def _marks_lock():
+    return locked("marks")
+
+
+def set_mark(pool: str, until: float, reason: str, source: str = "reading") -> None:
+    """source "reading": a vendor reading showed the limit, a later clean reading clears it.
+    source "error": only an error message showed it; it lasts until `until`."""
     with _marks_lock():
         data = active_marks()
-        data[pool] = {"until": int(until), "reason": reason, "set_at": int(time.time())}
+        data[pool] = {"until": int(until), "reason": reason, "set_at": int(time.time()), "source": source}
         write_json(marks_path(), data)
 
 

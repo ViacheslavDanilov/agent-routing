@@ -77,10 +77,10 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - It prints the report path on stdout and the quota the run used on stderr. Read the report.
 - Antigravity has no shell: give it the diff and the brief as files (`git diff main... >
 "$SCRATCH/diff.patch"`), and never ask it to run a check.
-- A tool call that needs approval (a command, a read outside the allowed folders) ends an
-  Antigravity run: exit 3. A write to a protected path (`.git`, `.claude`, `.agents`,
-  `.github`, `AGENTS.md`, `.env` and similar) is refused without ending the run; `delegate`
-  warns, and the diff shows what is missing.
+- Antigravity refuses a command, and a write to a protected path (`.git`, `.claude`, `.agents`,
+  `.github`, `AGENTS.md`, `.env` and similar), without ending the run; `delegate` warns, and
+  the diff and the report show what was skipped. A read or write outside the allowed folders
+  needs an approval nobody can give: it ends the run, exit 3.
 - After every implementation `delegate` checks the files the run changed. A protected name at
   any depth (any case), or a symlink out of the tree, fails the run with exit 3 and a list of
   paths to discard first.

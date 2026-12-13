@@ -80,6 +80,10 @@ def drain(proc, timeout=5):
                     pipe.close()
             except OSError:
                 pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
         return "", "[output abandoned: a child kept the pipes open]"
 
 
@@ -351,11 +355,12 @@ def refresh(max_age_s, timeout=20):
         codex_f = ex.submit(read_codex, timeout)
         agy_f = ex.submit(read_agy, timeout)
         readings = {"codex": codex_f.result(), **agy_f.result()}
-    current = store.read_json(readings_path())
-    newer = isinstance(current, dict) and isinstance(current.get("started"), (int, float)) \
-        and current["started"] > started
-    if not newer:
-        store.write_json(readings_path(), {"at": int(time.time()), "started": started, "readings": readings})
+    with store.locked("readings"):
+        current = store.read_json(readings_path())
+        newer = isinstance(current, dict) and isinstance(current.get("started"), (int, float)) \
+            and current["started"] > started
+        if not newer:
+            store.write_json(readings_path(), {"at": int(time.time()), "started": started, "readings": readings})
     return collect(max_age_s, cached_only=True)
 
 
@@ -391,10 +396,11 @@ def collect(max_age_s, cached_only=False, now=None):
             r["windows"] = [
                 _window(w["name"], w["used"], w.get("resets_at"), w["length"], now) for w in r.get("windows", [])
             ]
-            if any(w.get("rolled_over") for w in r["windows"]):
-                # A limit flag read before the reset no longer holds.
+            if r["windows"] and all(w.get("rolled_over") for w in r["windows"]):
+                # Every window reset since the reading, so its limit flags no longer hold. A spend
+                # control is not a window limit and stays until the next reading.
                 r["flags"] = {k: v for k, v in (r.get("flags") or {}).items()
-                              if k not in ("ordinary_usage_allowed", "limit_reached", "spend_control_reached")}
+                              if k not in ("ordinary_usage_allowed", "limit_reached")}
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             r = _reading(pool, "unknown", reason=f"bad cached reading: {exc}")
         readings[pool] = r
