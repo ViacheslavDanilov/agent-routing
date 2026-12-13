@@ -42,7 +42,8 @@ LIMIT_PATTERN = re.compile(
 PROTECTED = (
     ".git", ".husky", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml",
     ".claude", ".agents", ".github", ".gemini", ".codex", ".vscode", ".idea",
-    "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".env", ".env.local", ".envrc", ".mcp.json",
+    "AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md", "SKILL.md",
+    ".env", ".env.local", ".envrc", ".mcp.json",
 )
 # A deny rule does not end an Antigravity run and is not listed in `denied_actions`: the model
 # is told, skips the write and says so in its reply (checked live, 2026-12-13).
@@ -130,11 +131,10 @@ def _dirty(workdir):
 
 
 PROTECTED_FOLDED = {p.casefold() for p in PROTECTED}
-# Folders a caller may open one code folder inside with --allow (some projects keep scripts in
-# .agents/skills/<name>/scripts/). Git, hooks, CI and secrets never open.
-LIFTABLE = {".agents", ".claude", ".codex", ".gemini", ".vscode", ".idea"}
-# Agent instructions stay closed inside an allowed folder too.
-AGENT_FILES = {"agents.md", "claude.md", "gemini.md", "skill.md"}
+# --allow opens one code folder of a skill, and nothing else: <.agents|.claude>/skills/<name>/
+# <one of CODE_DIRS>. Hooks, agents, commands, settings, git, CI and secrets never open.
+SKILL_ROOTS = {".agents", ".claude"}
+CODE_DIRS = {"scripts", "src", "lib", "bin", "tests", "test"}
 
 
 # Inside any .git folder everything is watched except bulk data that cannot change what git
@@ -161,38 +161,96 @@ def _fingerprint(full):
     return "dir" if full.is_dir() else "other"
 
 
+def _under(rel_parts, prefix):
+    return tuple(rel_parts[:len(prefix)]) == prefix
+
+
 def _protected(rel_parts, allow=()):
-    folded = tuple(part.casefold() for part in rel_parts)
+    """A protected name at any depth, compared without case. Inside an --allow folder (matched by
+    its exact on-disk names) only a nested protected name or a Markdown file stays protected:
+    Markdown in a skill is instructions."""
     for prefix in allow:
-        if folded[:len(prefix)] == prefix:
-            rest = folded[len(prefix):]
-            return any(p in PROTECTED_FOLDED for p in rest) or bool(rest) and rest[-1] in AGENT_FILES
-    return any(p in PROTECTED_FOLDED for p in folded)
+        if _under(rel_parts, prefix):
+            rest = rel_parts[len(prefix):]
+            if not rest:
+                return True  # the folder itself is watched: removing it or swapping in a link fails
+            return any(p.casefold() in PROTECTED_FOLDED for p in rest) or rest[-1].casefold().endswith(".md")
+    return any(p.casefold() in PROTECTED_FOLDED for p in rel_parts)
+
+
+def _on_disk_parts(root, rel, item):
+    """The exact on-disk names of rel under root. Every level must be a real folder, not a link,
+    and a name that differs only in case must match exactly one entry."""
+    cur, parts = root, []
+    for part in rel.parts:
+        names = os.listdir(cur)
+        if part in names:
+            name = part
+        else:
+            matches = [n for n in names if n.casefold() == part.casefold()]
+            if len(matches) != 1:
+                raise SystemExit(f"delegate: --allow {item}: no single folder named {part} in {cur}")
+            name = matches[0]
+        cur = cur / name
+        if cur.is_symlink() or not cur.is_dir():
+            raise SystemExit(f"delegate: --allow {item} must be a folder inside the tree, reached without a link")
+        parts.append(name)
+    return tuple(parts)
 
 
 def _allowed_prefixes(workdir, raw):
-    """--allow folders as tuples of case-folded parts. Each must be an existing folder inside the
-    tree, reached without a symlink, at least one level below one of LIFTABLE, with no other
-    protected name on its path. Anything else is a usage error."""
+    """--allow folders as tuples of exact on-disk names: <.agents|.claude>/skills/<name>/<code dir>,
+    inside the tree, reached without a link, with no other protected name or Markdown name on the
+    way. Anything else is a usage error and nothing runs."""
     root = Path(workdir).resolve()
     out = []
     for item in raw or ():
-        full = Path(item) if Path(item).is_absolute() else root / item
+        full = Path(os.path.normpath(Path(item) if Path(item).is_absolute() else root / item))
         try:
-            rel = full.resolve().relative_to(root)
+            rel = full.relative_to(root)
         except ValueError:
-            raise SystemExit(f"delegate: --allow {item} is outside {root}") from None
-        if not full.is_dir() or Path(os.path.normpath(full)) != root / rel:
-            raise SystemExit(f"delegate: --allow {item} must be a folder inside the tree, not a link")
-        folded = tuple(p.casefold() for p in rel.parts)
-        hits = [i for i, p in enumerate(folded) if p in PROTECTED_FOLDED]
-        if len(hits) != 1 or folded[hits[0]] not in LIFTABLE or hits[0] == len(folded) - 1 \
-                or any(p in AGENT_FILES for p in folded):
+            raise SystemExit(f"delegate: --allow {item} is outside {root}; give a path relative to --dir") from None
+        parts = _on_disk_parts(root, rel, item)
+        folded = [p.casefold() for p in parts]
+        if len(parts) < 4 or folded[0] not in SKILL_ROOTS or folded[1] != "skills" \
+                or folded[3] not in CODE_DIRS or any(p in PROTECTED_FOLDED for p in folded[1:]) \
+                or any(p.endswith(".md") for p in folded):
             raise SystemExit(
-                f"delegate: --allow {item} must be a folder below one of {', '.join(sorted(LIFTABLE))}, "
-                "such as .agents/skills/<name>/scripts; git, hooks, CI and secrets never open")
-        out.append(folded)
+                f"delegate: --allow {item} must be a skill's code folder, .agents/skills/<name>/<"
+                + "|".join(sorted(CODE_DIRS)) + ">; nothing else opens")
+        out.append(parts)
     return tuple(out)
+
+
+def _agy_denies(workdir, allow):
+    """Write denies for Antigravity. A deny on a folder covers everything under it, so the outer
+    folder of an --allow path cannot keep its deny. Instead every existing sibling on the way down
+    is denied, and every existing Markdown file or protected name inside the allowed folder; the
+    guard after the run catches anything new."""
+    root = Path(workdir)
+    lifted = {a[0].casefold() for a in allow}
+    denies = [root / p for p in PROTECTED if p.casefold() not in lifted]
+    chain = {a[:i] for a in allow for i in range(1, len(a) + 1)}
+    for a in allow:
+        for i in range(len(a)):
+            parent = root.joinpath(*a[:i])
+            if i == 0:
+                continue  # the top level is covered by PROTECTED above
+            for name in os.listdir(parent):
+                if a[:i] + (name,) not in chain:
+                    denies.append(parent / name)
+        top = root.joinpath(*a)
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            for name in dirnames + filenames:
+                if name.casefold() in PROTECTED_FOLDED or name.casefold().endswith(".md") \
+                        or Path(dirpath, name).is_symlink():
+                    denies.append(Path(dirpath) / name)
+    seen, out = set(), []
+    for d in denies:
+        if str(d) not in seen:
+            seen.add(str(d))
+            out.append(f"write_file({d})")
+    return out
 
 
 def _tree_state(workdir, allow=()):
@@ -231,14 +289,21 @@ def _guard_violations(workdir, before, allow=()):
         if before.get(rel) == after.get(rel):
             continue
         fp = after.get(rel)
-        if fp and fp.startswith("link:") and not _protected(Path(rel).parts, allow):
+        parts = Path(rel).parts
+        if fp and fp.startswith("link:") and not _protected(parts, allow):
+            if any(_under(parts, a) for a in allow):
+                bad.append(f"{rel} (symlink inside an allowed folder)")
+                continue
             target = (root / rel).parent / fp[5:]
             try:
-                target.resolve().relative_to(root)
-                continue  # a new link that stays inside the tree is ordinary work
+                target_rel = target.resolve().relative_to(root)
             except ValueError:
                 bad.append(f"{rel} (symlink out of the tree)")
                 continue
+            if _protected(target_rel.parts):
+                bad.append(f"{rel} (symlink to a protected path)")
+                continue
+            continue  # a new link to ordinary code inside the tree is ordinary work
         bad.append(rel if fp else f"{rel} (removed)")
     return bad
 
@@ -331,21 +396,11 @@ def _run(cmd, timeout, cwd, stdin_text=None):
         sensors._kill_group(proc)
 
 
-def _real_parts(workdir, folded):
-    """The on-disk spelling of an allowed folder, for the sandbox and the prompt."""
-    cur, parts = Path(workdir), []
-    for want in folded:
-        name = next((n for n in os.listdir(cur) if n.casefold() == want), want)
-        parts.append(name)
-        cur = cur / name
-    return parts
-
-
 def _allow_text(workdir, allow):
     if not allow:
         return ""
-    names = ", ".join("/".join(_real_parts(workdir, a)) for a in allow)
-    return f"- The brief is about code in {names}: you may edit files there, but no SKILL.md or AGENTS.md.\n"
+    names = ", ".join("/".join(a) for a in allow)
+    return f"- The brief is about code in {names}: you may edit files there, but no Markdown file.\n"
 
 
 # --- Codex -------------------------------------------------------------------------------------
@@ -378,9 +433,9 @@ def codex(args, cfg):
     # Ignore sandbox relaxations in the user's Codex config: no network, and no writable root
     # beyond the folders passed with --allow (Codex keeps .agents and .codex read-only otherwise;
     # a root inside one opens that folder only, checked live 2026-12-14).
-    roots = [str(workdir.joinpath(*_real_parts(workdir, a))) for a in allow]
+    roots = [str(workdir.joinpath(*a)) for a in allow]
     common = ["-c", f"model_reasoning_effort={effort}", "-o", str(report),
-              "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots)}",
+              "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots, ensure_ascii=False)}",
               "-c", "sandbox_workspace_write.network_access=false"]
     if model:
         common = ["-m", model] + common
@@ -471,10 +526,7 @@ def agy(args, cfg):
             "permissions": {
                 "allow": [f"read_file({workdir})", f"read_file({brief})", f"write_file({workdir})"],
                 "deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-                # A deny on a folder covers everything under it, so a folder that holds an
-                # --allow path loses its deny here; the guard after the run still holds the rest.
-                + [f"write_file({workdir / p})" for p in PROTECTED
-                   if not any(p.casefold() in a for a in allow)],
+                + _agy_denies(workdir, allow),
             },
         }
         prompt = (
@@ -540,8 +592,8 @@ def build_parser():
 
     c = sub.add_parser("codex", help="run a job on Codex")
     csub = c.add_subparsers(dest="task", required=True)
-    allow_help = ("a code folder under .agents/ or .claude/ (such as .agents/skills/<name>/scripts) that "
-                  "the worker may edit; repeat for more")
+    allow_help = ("a skill's code folder, .agents/skills/<name>/scripts (or src, lib, bin, tests), that "
+                  "the worker may edit; Markdown there stays closed; repeat for more")
     for task in ("implement", "plan"):
         t = csub.add_parser(task)
         t.add_argument("brief")

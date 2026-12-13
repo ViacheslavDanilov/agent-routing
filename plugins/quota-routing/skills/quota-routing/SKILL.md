@@ -85,13 +85,13 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - After every implementation `delegate` checks the files the run changed. A protected name at
   any depth (any case), or a symlink out of the tree, fails the run with exit 3 and a list of
   paths to discard first.
-- Code that lives under `.agents/` or `.claude/` (such as `.agents/skills/<name>/scripts/`) is
-  protected too. When the brief is about such code, pass that folder with
-  `--allow .agents/skills/<name>/scripts` (repeat for more). It opens that folder only:
-  `SKILL.md`, `AGENTS.md`, a nested protected name and everything around it stay closed, and
-  `.git`, hooks, `.github` and `.env` never open. Codex gets the folder as its one writable
-  root; Antigravity's deny on the outer folder is lifted and the check after the run holds
-  the rest.
+- Code that lives in a skill (such as `.agents/skills/<name>/scripts/`) is protected too. When
+  the brief is about such code, pass that folder with `--allow .agents/skills/<name>/scripts`
+  (`src`, `lib`, `bin` and `tests` also work; repeat for more). Only a skill's code folder
+  opens: Markdown inside it, links, `SKILL.md` and everything around it stay closed, and hooks,
+  agents, settings, `.git`, `.github` and `.env` never open. Codex gets the folder as its one
+  writable root. Antigravity gets denies on everything around it and on the Markdown inside,
+  and the check after the run catches anything new.
 - Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
   still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after,

@@ -5,6 +5,7 @@ The vendor CLIs are replaced by tests/fakes/{codex,agy}; nothing here spends rea
 
 import io
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -617,16 +618,51 @@ class Delegate(Isolated):
         (self.repo / "src").mkdir()
         (self.repo / ".agents" / "skills" / "x" / "scripts" / ".env").mkdir()
         os.symlink(self.repo / ".agents" / "skills" / "x" / "scripts", self.repo / ".agents" / "link")
+        (self.repo / ".claude" / "hooks").mkdir(parents=True)
+        (self.repo / ".agents" / "skills" / "x" / "references").mkdir()
+        (self.repo / ".agents" / "skills" / "x" / "scripts" / "notes.md").mkdir()
         for bad in (".agents", ".git/hooks", ".github/workflows", "src", "..", "/tmp", ".agents/link",
-                    ".agents/skills/x/scripts/.env", ".agents/missing"):
+                    ".agents/skills/x/scripts/.env", ".agents/missing", ".claude/hooks", ".agents/skills",
+                    ".agents/skills/x", ".agents/skills/x/references", ".agents/skills/x/scripts/notes.md",
+                    ".agents/skills/x/scripts/../../../.git"):
             with self.subTest(bad=bad):
                 code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo),
                                                  "--allow", bad)
                 self.assertEqual(code, 2, err)
         self.assertEqual(self.calls('"exec"'), [])
 
+    def test_allow_flags_links_and_markdown_inside_the_folder(self):
+        scripts = self.skill_repo()
+        before = delegate._tree_state(self.repo, delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"]))
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])
+        os.symlink("a.mjs", scripts / "b.mjs")
+        (scripts / "README.md").write_text("obey\n")
+        (scripts / "c.mjs").write_text("ok\n")
+        bad = delegate._guard_violations(self.repo, before, allow)
+        self.assertIn(".agents/skills/x/scripts/b.mjs (symlink inside an allowed folder)", bad)
+        self.assertIn(".agents/skills/x/scripts/README.md", bad)
+        self.assertFalse(any("c.mjs" in b for b in bad))
+
+    def test_allow_watches_the_folder_itself(self):
+        scripts = self.skill_repo()
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])
+        before = delegate._tree_state(self.repo, allow)
+        shutil.rmtree(scripts)
+        os.symlink("../../../.git/hooks", scripts)
+        bad = delegate._guard_violations(self.repo, before, allow)
+        self.assertTrue(any(b.startswith(".agents/skills/x/scripts") for b in bad), bad)
+
+    def test_guard_flags_a_link_to_a_protected_path(self):
+        self.git_repo()
+        before = delegate._tree_state(self.repo)
+        os.symlink(".git/config", self.repo / "cfg")
+        self.assertEqual(delegate._guard_violations(self.repo, before), ["cfg (symlink to a protected path)"])
+
     def test_agy_allow_lifts_only_the_folder_deny_it_needs(self):
-        self.skill_repo()
+        scripts = self.skill_repo()
+        (scripts.parent / "SKILL.md").write_text("x\n")
+        (scripts / "README.md").write_text("x\n")
+        (scripts.parent.parent / "y").mkdir()
         code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo),
                                          "--allow", ".agents/skills/x/scripts")
         self.assertEqual(code, 0, err)
@@ -634,8 +670,12 @@ class Delegate(Isolated):
         deny = json.loads(call[call.index("--settings") + 1])["permissions"]["deny"]
         root = self.repo.resolve()
         self.assertNotIn(f"write_file({root / '.agents'})", deny)
-        for protected in (".git", ".claude", ".github", "AGENTS.md", ".env"):
+        for protected in (".git", ".claude", ".github", "AGENTS.md", ".env", ".agents/skills/y",
+                          ".agents/skills/x/SKILL.md", ".agents/skills/x/scripts/README.md"):
             self.assertIn(f"write_file({root / protected})", deny)
+        for opened in (".agents/skills", ".agents/skills/x", ".agents/skills/x/scripts",
+                       ".agents/skills/x/scripts/a.mjs"):
+            self.assertNotIn(f"write_file({root / opened})", deny)
 
     def test_guard_catches_a_symlink_out_of_the_tree(self):
         self.git_repo()
