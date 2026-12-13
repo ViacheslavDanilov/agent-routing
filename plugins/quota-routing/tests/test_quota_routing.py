@@ -522,7 +522,7 @@ class Delegate(Isolated):
         self.assertEqual(self.calls('"exec"'), [])
 
     def test_marked_pool_never_starts_a_run(self):
-        store.set_mark("codex", time.time() + 600, "test")
+        store.set_mark("codex", time.time() + 600, "test", source="error")
         code, _, _ = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 3)
         self.assertEqual(self.calls('"exec"'), [])
@@ -660,6 +660,21 @@ class Delegate(Isolated):
         self.assertEqual(len(allow), 1)
         self.assertTrue((self.repo.joinpath(*allow[0])).is_dir())
 
+    def test_allow_with_a_missing_dir_is_a_usage_error(self):
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.dir / "nope"),
+                                         "--allow", ".agents/skills/x/scripts")
+        self.assertEqual(code, 2, err)
+
+    def test_agy_does_not_walk_node_modules(self):
+        scripts = self.skill_repo()
+        nm = scripts / "node_modules" / "pkg"
+        nm.mkdir(parents=True)
+        (nm / "README.md").write_text("x\n")
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])
+        denies = delegate._agy_denies(self.repo.resolve(), allow)
+        self.assertIn(f"write_file({self.repo.resolve() / '.agents/skills/x/scripts/node_modules'})", denies)
+        self.assertFalse(any("README.md" in d for d in denies))
+
     def test_allow_watches_the_folder_itself(self):
         scripts = self.skill_repo()
         allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])
@@ -690,6 +705,8 @@ class Delegate(Isolated):
         for protected in (".git", ".claude", ".github", "AGENTS.md", ".env", ".agents/skills/y",
                           ".agents/skills/x/SKILL.md", ".agents/skills/x/scripts/README.md"):
             self.assertIn(f"write_file({root / protected})", deny)
+        for absent in (".agents/hooks", ".agents/settings.local.json", ".agents/AGENTS.md"):
+            self.assertIn(f"write_file({root / absent})", deny)
         for opened in (".agents/skills", ".agents/skills/x", ".agents/skills/x/scripts",
                        ".agents/skills/x/scripts/a.mjs"):
             self.assertNotIn(f"write_file({root / opened})", deny)

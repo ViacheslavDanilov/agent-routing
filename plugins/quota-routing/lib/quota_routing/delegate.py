@@ -57,7 +57,9 @@ LIMITS_TEXT = """Limits:
 - Edit only what the brief names. Never run git add, git commit, git push or any command that
   changes git state.
 - Never install or upgrade a package or a tool.
-- Never edit AGENTS.md, CLAUDE.md, .agents/, .claude/ or .github/ unless the brief is about them.
+- Never edit agent instructions or settings: AGENTS.md, CLAUDE.md, GEMINI.md, SKILL.md, any
+  Markdown under .agents/ or .claude/, .agents/, .claude/, .github/ or .git/, except a code folder
+  this prompt opens below. Such a change fails the whole run.
 - Do not use skills or slash commands."""
 
 
@@ -136,6 +138,10 @@ PROTECTED_FOLDED = {p.casefold() for p in PROTECTED}
 # <one of CODE_DIRS>. Hooks, agents, commands, settings, git, CI and secrets never open.
 SKILL_ROOTS = {".agents", ".claude"}
 CODE_DIRS = {"scripts", "src", "lib", "bin", "tests", "test"}
+# Paths under a lifted .agents or .claude that Antigravity is denied whether they exist or not.
+WELL_KNOWN = ("settings.json", "settings.local.json", "hooks", "agents", "commands", "rules",
+              "output-styles", "AGENTS.md", "CLAUDE.md", ".mcp.json")
+AGY_SETTINGS_MAX = 100_000  # Linux caps one argument at 128 KiB
 
 
 # Inside any .git folder everything is watched except bulk data that cannot change what git
@@ -184,7 +190,10 @@ def _on_disk_parts(root, rel, item):
     and a name that differs only in case must match exactly one entry."""
     cur, parts = root, []
     for part in rel.parts:
-        names = os.listdir(cur)
+        try:
+            names = os.listdir(cur)
+        except OSError as exc:
+            raise SystemExit(f"delegate: --allow {item}: cannot read {cur}: {exc}") from None
         if part in names:
             name = part
         else:
@@ -232,6 +241,9 @@ def _agy_denies(workdir, allow):
     root = Path(workdir)
     lifted = {a[0].casefold() for a in allow}
     denies = [root / p for p in PROTECTED if p.casefold() not in lifted]
+    for a in allow:
+        denies += [root / a[0] / w for w in WELL_KNOWN]
+        denies.append(root.joinpath(*a[:3]) / "SKILL.md")
     chain = {a[:i] for a in allow for i in range(1, len(a) + 1)}
     for a in allow:
         for i in range(len(a)):
@@ -243,10 +255,15 @@ def _agy_denies(workdir, allow):
                     denies.append(parent / name)
         top = root.joinpath(*a)
         for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            keep = []
             for name in dirnames + filenames:
-                if name.casefold() in PROTECTED_FOLDED or name.casefold().endswith(".md") \
+                folded = name.casefold()
+                if folded in PROTECTED_FOLDED or folded.endswith(".md") or folded == "node_modules" \
                         or Path(dirpath, name).is_symlink():
-                    denies.append(Path(dirpath) / name)
+                    denies.append(Path(dirpath) / name)  # a folder is denied whole, not walked
+                elif name in dirnames:
+                    keep.append(name)
+            dirnames[:] = keep
     seen, out = set(), []
     for d in denies:
         if str(d) not in seen:
@@ -299,6 +316,9 @@ def _guard_violations(workdir, before, allow=()):
             target = (root / rel).parent / fp[5:]
             try:
                 target_rel = target.resolve().relative_to(root)
+            except RuntimeError:  # a link loop on Python 3.9
+                bad.append(f"{rel} (symlink loop)")
+                continue
             except ValueError:
                 bad.append(f"{rel} (symlink out of the tree)")
                 continue
@@ -532,6 +552,9 @@ def agy(args, cfg):
                 + _agy_denies(workdir, allow),
             },
         }
+        if len(json.dumps(settings)) > AGY_SETTINGS_MAX:
+            raise Unavailable("the allowed folder holds too many Markdown files or links to deny one by one "
+                              "for Antigravity; use Codex or narrow --allow")
         prompt = (
             f"Read the brief at {brief} and implement it in {workdir} by editing files.\n{LIMITS_TEXT}\n"
             + _allow_text(workdir, allow) +

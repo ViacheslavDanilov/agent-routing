@@ -92,6 +92,9 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
   agents, settings, `.git`, `.github` and `.env` never open. Codex gets the folder as its one
   writable root. Antigravity gets denies on everything around it and on the Markdown inside,
   and the check after the run catches anything new.
+- Agent instructions are never delegated: a run that changes `SKILL.md`, `AGENTS.md`,
+  `CLAUDE.md` or `GEMINI.md` anywhere, or Markdown under `.agents/` or `.claude/`, fails with
+  exit 3. Write those in the session.
 - Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
   still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after,
