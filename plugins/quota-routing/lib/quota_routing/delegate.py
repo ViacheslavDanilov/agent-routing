@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import traceback
+import unicodedata
 from pathlib import Path
 
 from . import policy, sensors, store
@@ -174,7 +175,7 @@ def _protected(rel_parts, allow=()):
             rest = rel_parts[len(prefix):]
             if not rest:
                 return True  # the folder itself is watched: removing it or swapping in a link fails
-            return any(p.casefold() in PROTECTED_FOLDED for p in rest) or rest[-1].casefold().endswith(".md")
+            return any(p.casefold() in PROTECTED_FOLDED or p.casefold().endswith(".md") for p in rest)
     return any(p.casefold() in PROTECTED_FOLDED for p in rel_parts)
 
 
@@ -187,7 +188,8 @@ def _on_disk_parts(root, rel, item):
         if part in names:
             name = part
         else:
-            matches = [n for n in names if n.casefold() == part.casefold()]
+            want = unicodedata.normalize("NFC", part).casefold()
+            matches = [n for n in names if unicodedata.normalize("NFC", n).casefold() == want]
             if len(matches) != 1:
                 raise SystemExit(f"delegate: --allow {item}: no single folder named {part} in {cur}")
             name = matches[0]
@@ -423,11 +425,11 @@ def _codex_model(cfg, override):
 
 def codex(args, cfg):
     pool = "codex"
+    workdir = Path(args.dir).resolve()
+    allow = _allowed_prefixes(workdir, getattr(args, "allow", None))  # a bad value is exit 2 on any worker
     before = _gate(pool, cfg, "codex")
     model = _codex_model(cfg, args.model)
     effort = args.effort or cfg["models"]["codex_effort"]
-    workdir = Path(args.dir).resolve()
-    allow = _allowed_prefixes(workdir, getattr(args, "allow", None))
     run = _run_dir(pool, args.task)
     report, log = run / "report.md", run / "log.txt"
     # Ignore sandbox relaxations in the user's Codex config: no network, and no writable root
@@ -505,14 +507,15 @@ def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
     pool = _pool_for_model(model)
+    workdir, allow = None, ()
+    if args.task == "implement":
+        workdir = Path(args.dir).resolve()
+        allow = _allowed_prefixes(workdir, args.allow)  # a bad value is exit 2 on any worker
     before = _gate(pool, cfg, "agy")
     run = _run_dir(pool, args.task)
     out_json, err_txt, report = run / "out.json", run / "err.txt", run / "report.md"
-    workdir, allow = None, ()
 
     if args.task == "implement":
-        workdir = Path(args.dir).resolve()
-        allow = _allowed_prefixes(workdir, args.allow)
         src = Path(args.brief)
         if not src.is_file():
             raise SystemExit(f"delegate: no brief at {args.brief}")

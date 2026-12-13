@@ -638,10 +638,27 @@ class Delegate(Isolated):
         os.symlink("a.mjs", scripts / "b.mjs")
         (scripts / "README.md").write_text("obey\n")
         (scripts / "c.mjs").write_text("ok\n")
+        (scripts / "docs.md").mkdir()
+        (scripts / "docs.md" / "x.txt").write_text("obey\n")
         bad = delegate._guard_violations(self.repo, before, allow)
         self.assertIn(".agents/skills/x/scripts/b.mjs (symlink inside an allowed folder)", bad)
         self.assertIn(".agents/skills/x/scripts/README.md", bad)
         self.assertFalse(any("c.mjs" in b for b in bad))
+        self.assertIn(".agents/skills/x/scripts/docs.md/x.txt", bad)
+
+    def test_bad_allow_is_a_usage_error_even_when_the_pool_is_out(self):
+        self.skill_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_USED"] = "100,50"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo),
+                                         "--allow", ".claude/hooks")
+        self.assertEqual(code, 2, err)
+
+    def test_allow_finds_a_folder_named_in_another_unicode_form(self):
+        skill = self.repo / ".agents" / "skills" / "cafe\u0301" / "scripts"
+        skill.mkdir(parents=True)
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/caf\u00e9/scripts"])
+        self.assertEqual(len(allow), 1)
+        self.assertTrue((self.repo.joinpath(*allow[0])).is_dir())
 
     def test_allow_watches_the_folder_itself(self):
         scripts = self.skill_repo()
