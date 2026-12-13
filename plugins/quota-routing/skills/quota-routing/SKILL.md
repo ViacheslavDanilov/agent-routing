@@ -68,6 +68,7 @@ Opus on Google's quota and is small, so it is a reserve, not a workhorse).
 
 ```bash
 delegate codex implement BRIEF.md [--dir .] [--effort high]   # edits the tree, never commits
+                                    [--allow .agents/skills/x/scripts]  # code under .agents/
 delegate codex plan BRIEF.md                                    # read-only plan
 delegate codex review --base main                               # read-only bug hunt on the branch
 delegate agy implement BRIEF.md [--model gemini-4-neon-high]    # edits --dir only, no shell
@@ -84,6 +85,16 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - After every implementation `delegate` checks the files the run changed. A protected name at
   any depth (any case), or a symlink out of the tree, fails the run with exit 3 and a list of
   paths to discard first.
+- Code that lives in a skill (such as `.agents/skills/<name>/scripts/`) is protected too. When
+  the brief is about such code, pass that folder with `--allow .agents/skills/<name>/scripts`
+  (`src`, `lib`, `bin` and `tests` also work; repeat for more). Only a skill's code folder
+  opens: Markdown inside it, links, `SKILL.md` and everything around it stay closed, and hooks,
+  agents, settings, `.git`, `.github` and `.env` never open. Codex gets the folder as its one
+  writable root. Antigravity gets denies on everything around it and on the Markdown inside,
+  and the check after the run catches anything new.
+- Agent instructions are never delegated: a run that changes `SKILL.md`, `AGENTS.md`,
+  `CLAUDE.md` or `GEMINI.md` anywhere, or Markdown under `.agents/` or `.claude/`, fails with
+  exit 3. Write those in the session.
 - Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
   still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after,

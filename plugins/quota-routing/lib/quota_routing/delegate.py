@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import traceback
+import unicodedata
 from pathlib import Path
 
 from . import policy, sensors, store
@@ -42,7 +43,8 @@ LIMIT_PATTERN = re.compile(
 PROTECTED = (
     ".git", ".husky", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml",
     ".claude", ".agents", ".github", ".gemini", ".codex", ".vscode", ".idea",
-    "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".env", ".env.local", ".envrc", ".mcp.json",
+    "AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md", "SKILL.md",
+    ".env", ".env.local", ".envrc", ".mcp.json",
 )
 # A deny rule does not end an Antigravity run and is not listed in `denied_actions`: the model
 # is told, skips the write and says so in its reply (checked live, 2026-12-13).
@@ -55,7 +57,9 @@ LIMITS_TEXT = """Limits:
 - Edit only what the brief names. Never run git add, git commit, git push or any command that
   changes git state.
 - Never install or upgrade a package or a tool.
-- Never edit AGENTS.md, CLAUDE.md, .agents/, .claude/ or .github/ unless the brief is about them.
+- Never edit agent instructions or settings: AGENTS.md, CLAUDE.md, GEMINI.md, SKILL.md, any
+  Markdown under .agents/ or .claude/, .agents/, .claude/, .github/ or .git/, except a code folder
+  this prompt opens below. Such a change fails the whole run.
 - Do not use skills or slash commands."""
 
 
@@ -130,6 +134,14 @@ def _dirty(workdir):
 
 
 PROTECTED_FOLDED = {p.casefold() for p in PROTECTED}
+# --allow opens one code folder of a skill, and nothing else: <.agents|.claude>/skills/<name>/
+# <one of CODE_DIRS>. Hooks, agents, commands, settings, git, CI and secrets never open.
+SKILL_ROOTS = {".agents", ".claude"}
+CODE_DIRS = {"scripts", "src", "lib", "bin", "tests", "test"}
+# Paths under a lifted .agents or .claude that Antigravity is denied whether they exist or not.
+WELL_KNOWN = ("settings.json", "settings.local.json", "hooks", "agents", "commands", "rules",
+              "output-styles", "AGENTS.md", "CLAUDE.md", ".mcp.json")
+AGY_SETTINGS_MAX = 100_000  # Linux caps one argument at 128 KiB
 
 
 # Inside any .git folder everything is watched except bulk data that cannot change what git
@@ -156,11 +168,111 @@ def _fingerprint(full):
     return "dir" if full.is_dir() else "other"
 
 
-def _protected(rel_parts):
-    return any(part.casefold() in PROTECTED_FOLDED for part in rel_parts)
+def _under(rel_parts, prefix):
+    return tuple(rel_parts[:len(prefix)]) == prefix
 
 
-def _tree_state(workdir):
+def _protected(rel_parts, allow=()):
+    """A protected name at any depth, compared without case. Inside an --allow folder (matched by
+    its exact on-disk names) only a nested protected name or a Markdown file stays protected:
+    Markdown in a skill is instructions."""
+    for prefix in allow:
+        if _under(rel_parts, prefix):
+            rest = rel_parts[len(prefix):]
+            if not rest:
+                return True  # the folder itself is watched: removing it or swapping in a link fails
+            return any(p.casefold() in PROTECTED_FOLDED or p.casefold().endswith(".md") for p in rest)
+    return any(p.casefold() in PROTECTED_FOLDED for p in rel_parts)
+
+
+def _on_disk_parts(root, rel, item):
+    """The exact on-disk names of rel under root. Every level must be a real folder, not a link,
+    and a name that differs only in case must match exactly one entry."""
+    cur, parts = root, []
+    for part in rel.parts:
+        try:
+            names = os.listdir(cur)
+        except OSError as exc:
+            raise SystemExit(f"delegate: --allow {item}: cannot read {cur}: {exc}") from None
+        if part in names:
+            name = part
+        else:
+            want = unicodedata.normalize("NFC", part).casefold()
+            matches = [n for n in names if unicodedata.normalize("NFC", n).casefold() == want]
+            if len(matches) != 1:
+                raise SystemExit(f"delegate: --allow {item}: no single folder named {part} in {cur}")
+            name = matches[0]
+        cur = cur / name
+        if cur.is_symlink() or not cur.is_dir():
+            raise SystemExit(f"delegate: --allow {item} must be a folder inside the tree, reached without a link")
+        parts.append(name)
+    return tuple(parts)
+
+
+def _allowed_prefixes(workdir, raw):
+    """--allow folders as tuples of exact on-disk names: <.agents|.claude>/skills/<name>/<code dir>,
+    inside the tree, reached without a link, with no other protected name or Markdown name on the
+    way. Anything else is a usage error and nothing runs."""
+    root = Path(workdir).resolve()
+    out = []
+    for item in raw or ():
+        full = Path(os.path.normpath(Path(item) if Path(item).is_absolute() else root / item))
+        try:
+            rel = full.relative_to(root)
+        except ValueError:
+            raise SystemExit(f"delegate: --allow {item} is outside {root}; give a path relative to --dir") from None
+        parts = _on_disk_parts(root, rel, item)
+        folded = [p.casefold() for p in parts]
+        if len(parts) < 4 or folded[0] not in SKILL_ROOTS or folded[1] != "skills" \
+                or folded[3] not in CODE_DIRS or any(p in PROTECTED_FOLDED for p in folded[1:]) \
+                or any(p.endswith(".md") for p in folded):
+            raise SystemExit(
+                f"delegate: --allow {item} must be a skill's code folder, .agents/skills/<name>/<"
+                + "|".join(sorted(CODE_DIRS)) + ">; nothing else opens")
+        out.append(parts)
+    return tuple(out)
+
+
+def _agy_denies(workdir, allow):
+    """Write denies for Antigravity. A deny on a folder covers everything under it, so the outer
+    folder of an --allow path cannot keep its deny. Instead every existing sibling on the way down
+    is denied, and every existing Markdown file or protected name inside the allowed folder; the
+    guard after the run catches anything new."""
+    root = Path(workdir)
+    lifted = {a[0].casefold() for a in allow}
+    denies = [root / p for p in PROTECTED if p.casefold() not in lifted]
+    for a in allow:
+        denies += [root / a[0] / w for w in WELL_KNOWN]
+        denies.append(root.joinpath(*a[:3]) / "SKILL.md")
+    chain = {a[:i] for a in allow for i in range(1, len(a) + 1)}
+    for a in allow:
+        for i in range(len(a)):
+            parent = root.joinpath(*a[:i])
+            if i == 0:
+                continue  # the top level is covered by PROTECTED above
+            for name in os.listdir(parent):
+                if a[:i] + (name,) not in chain:
+                    denies.append(parent / name)
+        top = root.joinpath(*a)
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            keep = []
+            for name in dirnames + filenames:
+                folded = name.casefold()
+                if folded in PROTECTED_FOLDED or folded.endswith(".md") or folded == "node_modules" \
+                        or Path(dirpath, name).is_symlink():
+                    denies.append(Path(dirpath) / name)  # a folder is denied whole, not walked
+                elif name in dirnames:
+                    keep.append(name)
+            dirnames[:] = keep
+    seen, out = set(), []
+    for d in denies:
+        if str(d) not in seen:
+            seen.add(str(d))
+            out.append(f"write_file({d})")
+    return out
+
+
+def _tree_state(workdir, allow=()):
     """{relative path: fingerprint} for every symlink and every path under a protected name, at
     any depth and in any case, found by walking the folder itself: ignored files and nested
     repositories count too. Raises OSError when the folder cannot be walked."""
@@ -178,32 +290,42 @@ def _tree_state(workdir):
         for name in dirnames + filenames:
             full = Path(dirpath) / name
             rel = rel_dir / name
-            if full.is_symlink() or _protected(rel.parts):
+            if full.is_symlink() or _protected(rel.parts, allow):
                 state[str(rel)] = _fingerprint(full)
     if errors:
         raise OSError(f"cannot walk {root}: {errors[0]}")
     return state
 
 
-def _guard_violations(workdir, before):
+def _guard_violations(workdir, before, allow=()):
     """Paths this run created, changed or removed that no worker may touch: a protected name at
     any depth, compared without case, or a symlink. A second line behind the CLI's own rules,
     which match path strings and may miss `.Claude/` or a nested `AGENTS.md`."""
-    after = _tree_state(workdir)
+    after = _tree_state(workdir, allow)
     root = Path(workdir).resolve()
     bad = []
     for rel in sorted(set(before) | set(after)):
         if before.get(rel) == after.get(rel):
             continue
         fp = after.get(rel)
-        if fp and fp.startswith("link:") and not _protected(Path(rel).parts):
+        parts = Path(rel).parts
+        if fp and fp.startswith("link:") and not _protected(parts, allow):
+            if any(_under(parts, a) for a in allow):
+                bad.append(f"{rel} (symlink inside an allowed folder)")
+                continue
             target = (root / rel).parent / fp[5:]
             try:
-                target.resolve().relative_to(root)
-                continue  # a new link that stays inside the tree is ordinary work
+                target_rel = target.resolve().relative_to(root)
+            except RuntimeError:  # a link loop on Python 3.9
+                bad.append(f"{rel} (symlink loop)")
+                continue
             except ValueError:
                 bad.append(f"{rel} (symlink out of the tree)")
                 continue
+            if _protected(target_rel.parts):
+                bad.append(f"{rel} (symlink to a protected path)")
+                continue
+            continue  # a new link to ordinary code inside the tree is ordinary work
         bad.append(rel if fp else f"{rel} (removed)")
     return bad
 
@@ -258,17 +380,17 @@ def _failed(pool, task, model, cfg, before, started, problem, error_text, run, w
     raise Unavailable(msg)
 
 
-def _snapshot_tree(workdir):
+def _snapshot_tree(workdir, allow=()):
     """The guard's view before a run. A tree that cannot be read is not handed to a worker."""
     try:
-        return _tree_state(workdir)
+        return _tree_state(workdir, allow)
     except OSError as exc:
         raise Unavailable(f"cannot check the working tree before the run: {exc}") from exc
 
 
-def _enforce_guard(pool, task, model, before, started, run, workdir, tree_before, extra):
+def _enforce_guard(pool, task, model, before, started, run, workdir, tree_before, extra, allow=()):
     try:
-        bad = _guard_violations(workdir, tree_before)
+        bad = _guard_violations(workdir, tree_before, allow)
     except OSError as exc:
         bad = [f"(the tree could not be checked after the run: {exc})"]
     if bad:
@@ -296,6 +418,13 @@ def _run(cmd, timeout, cwd, stdin_text=None):
         sensors._kill_group(proc)
 
 
+def _allow_text(workdir, allow):
+    if not allow:
+        return ""
+    names = ", ".join("/".join(a) for a in allow)
+    return f"- The brief is about code in {names}: you may edit files there, but no Markdown file.\n"
+
+
 # --- Codex -------------------------------------------------------------------------------------
 
 
@@ -316,15 +445,19 @@ def _codex_model(cfg, override):
 
 def codex(args, cfg):
     pool = "codex"
+    workdir = Path(args.dir).resolve()
+    allow = _allowed_prefixes(workdir, getattr(args, "allow", None))  # a bad value is exit 2 on any worker
     before = _gate(pool, cfg, "codex")
     model = _codex_model(cfg, args.model)
     effort = args.effort or cfg["models"]["codex_effort"]
-    workdir = Path(args.dir).resolve()
     run = _run_dir(pool, args.task)
     report, log = run / "report.md", run / "log.txt"
-    # Ignore sandbox relaxations in the user's Codex config: no extra writable roots, no network.
+    # Ignore sandbox relaxations in the user's Codex config: no network, and no writable root
+    # beyond the folders passed with --allow (Codex keeps .agents and .codex read-only otherwise;
+    # a root inside one opens that folder only, checked live 2026-12-14).
+    roots = [str(workdir.joinpath(*a)) for a in allow]
     common = ["-c", f"model_reasoning_effort={effort}", "-o", str(report),
-              "-c", "sandbox_workspace_write.writable_roots=[]",
+              "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots, ensure_ascii=False)}",
               "-c", "sandbox_workspace_write.network_access=false"]
     if model:
         common = ["-m", model] + common
@@ -336,6 +469,7 @@ def codex(args, cfg):
         if args.task == "implement":
             prompt = (
                 f"Read the brief at {brief} and implement it in this working tree.\n{LIMITS_TEXT}\n"
+                + _allow_text(workdir, allow) +
                 "When done, reply with: the files you changed, the commands you ran and what they "
                 "printed, and anything you could not do."
             )
@@ -355,12 +489,12 @@ def codex(args, cfg):
         cmd = ["codex", "exec", "review"] + target + ["-c", "sandbox_mode=read-only"] + common
         cwd, timeout = str(workdir), 1800
 
-    tree_before = _snapshot_tree(workdir) if args.task == "implement" else None
+    tree_before = _snapshot_tree(workdir, allow) if args.task == "implement" else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd)
     log.write_text(f"$ {' '.join(cmd)}\n\n--- stdout\n{out}\n--- stderr\n{err}", encoding="utf-8")
     if args.task == "implement":
-        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
+        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code}, allow)
     has_report = report.is_file() and report.read_text(encoding="utf-8", errors="replace").strip()
     if code != 0 or not has_report:
         problem = "timed out" if code is None else f"exit {code}" if code != 0 else "the run produced no report"
@@ -393,13 +527,15 @@ def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
     pool = _pool_for_model(model)
+    workdir, allow = None, ()
+    if args.task == "implement":
+        workdir = Path(args.dir).resolve()
+        allow = _allowed_prefixes(workdir, args.allow)  # a bad value is exit 2 on any worker
     before = _gate(pool, cfg, "agy")
     run = _run_dir(pool, args.task)
     out_json, err_txt, report = run / "out.json", run / "err.txt", run / "report.md"
-    workdir = None
 
     if args.task == "implement":
-        workdir = Path(args.dir).resolve()
         src = Path(args.brief)
         if not src.is_file():
             raise SystemExit(f"delegate: no brief at {args.brief}")
@@ -413,11 +549,15 @@ def agy(args, cfg):
             "permissions": {
                 "allow": [f"read_file({workdir})", f"read_file({brief})", f"write_file({workdir})"],
                 "deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-                + [f"write_file({workdir / p})" for p in PROTECTED],
+                + _agy_denies(workdir, allow),
             },
         }
+        if len(json.dumps(settings)) > AGY_SETTINGS_MAX:
+            raise Unavailable("the allowed folder holds too many Markdown files or links to deny one by one "
+                              "for Antigravity; use Codex or narrow --allow")
         prompt = (
             f"Read the brief at {brief} and implement it in {workdir} by editing files.\n{LIMITS_TEXT}\n"
+            + _allow_text(workdir, allow) +
             "- Do not run any command, not even a check: the caller runs it. Commands are refused.\n"
             "- Read and write only inside the folders named here. Any other read or write needs an "
             "approval nobody can give, and ends your run.\n"
@@ -448,13 +588,13 @@ def agy(args, cfg):
     # The prompt goes through stdin: argv is capped at 128 KiB per argument on Linux.
     cmd = ["agy", "--model", model, "--mode", mode, "--disable-slash-commands", "--settings",
            json.dumps(settings), "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
-    tree_before = _snapshot_tree(workdir) if workdir is not None else None
+    tree_before = _snapshot_tree(workdir, allow) if workdir is not None else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
     out_json.write_text(out, encoding="utf-8")
     err_txt.write_text(err, encoding="utf-8")
     if workdir is not None:
-        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code})
+        _enforce_guard(pool, args.task, model, before, started, run, workdir, tree_before, {"exit": code}, allow)
     reply, problem = _agy_result(out_json)
     data = store.read_json(out_json)
     tokens = (data.get("usage") or {}).get("total_tokens") if isinstance(data, dict) else None
@@ -478,12 +618,16 @@ def build_parser():
 
     c = sub.add_parser("codex", help="run a job on Codex")
     csub = c.add_subparsers(dest="task", required=True)
+    allow_help = ("a skill's code folder, .agents/skills/<name>/scripts (or src, lib, bin, tests), that "
+                  "the worker may edit; Markdown there stays closed; repeat for more")
     for task in ("implement", "plan"):
         t = csub.add_parser(task)
         t.add_argument("brief")
         t.add_argument("--dir", default=".")
         t.add_argument("--model")
         t.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
+        if task == "implement":
+            t.add_argument("--allow", action="append", metavar="FOLDER", help=allow_help)
     r = csub.add_parser("review")
     g = r.add_mutually_exclusive_group(required=True)
     g.add_argument("--base")
@@ -498,6 +642,7 @@ def build_parser():
     ai.add_argument("brief")
     ai.add_argument("--dir", default=".")
     ai.add_argument("--model")
+    ai.add_argument("--allow", action="append", metavar="FOLDER", help=allow_help)
     ar = asub.add_parser("review")
     ar.add_argument("files", nargs="+")
     ar.add_argument("--model")

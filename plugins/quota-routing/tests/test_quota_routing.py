@@ -5,6 +5,7 @@ The vendor CLIs are replaced by tests/fakes/{codex,agy}; nothing here spends rea
 
 import io
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -521,7 +522,7 @@ class Delegate(Isolated):
         self.assertEqual(self.calls('"exec"'), [])
 
     def test_marked_pool_never_starts_a_run(self):
-        store.set_mark("codex", time.time() + 600, "test")
+        store.set_mark("codex", time.time() + 600, "test", source="error")
         code, _, _ = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 3)
         self.assertEqual(self.calls('"exec"'), [])
@@ -572,6 +573,143 @@ class Delegate(Isolated):
         code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 3)
         self.assertIn("pkg/AGENTS.md", err)
+
+    def skill_repo(self):
+        self.git_repo()
+        scripts = self.repo / ".agents" / "skills" / "x" / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "a.mjs").write_text("export const a = 1;\n")
+        return scripts
+
+    def test_allow_opens_one_code_folder_for_codex(self):
+        scripts = self.skill_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "skill_scripts"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo),
+                                         "--allow", ".Agents/skills/x/scripts")
+        self.assertEqual(code, 0, err)
+        call = self.calls('"exec"')[0]
+        roots = [a for a in call if a.startswith("sandbox_workspace_write.writable_roots=")][0]
+        self.assertEqual(json.loads(roots.split("=", 1)[1]), [str(scripts.resolve())])
+        self.assertIn(".agents/skills/x/scripts", call[-1])
+
+    def test_without_allow_the_code_folder_stays_closed(self):
+        self.skill_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "skill_scripts"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn(".agents/skills/x/scripts/a.mjs", err)
+        call = self.calls('"exec"')[0]
+        self.assertIn("sandbox_workspace_write.writable_roots=[]", call)
+
+    def test_allow_keeps_agent_instructions_closed(self):
+        self.skill_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "skill_md"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo),
+                                         "--allow", ".agents/skills/x/scripts")
+        self.assertEqual(code, 3)
+        self.assertIn(".agents/skills/x/scripts/SKILL.md", err)
+        self.assertIn(".agents/skills/x/SKILL.md", err)
+        self.assertNotIn("a.mjs", err.split("may change:")[1].split(". Discard")[0])
+
+    def test_allow_refuses_folders_that_never_open(self):
+        self.skill_repo()
+        (self.repo / ".git" / "hooks").mkdir(exist_ok=True)
+        (self.repo / ".github" / "workflows").mkdir(parents=True)
+        (self.repo / "src").mkdir()
+        (self.repo / ".agents" / "skills" / "x" / "scripts" / ".env").mkdir()
+        os.symlink(self.repo / ".agents" / "skills" / "x" / "scripts", self.repo / ".agents" / "link")
+        (self.repo / ".claude" / "hooks").mkdir(parents=True)
+        (self.repo / ".agents" / "skills" / "x" / "references").mkdir()
+        (self.repo / ".agents" / "skills" / "x" / "scripts" / "notes.md").mkdir()
+        for bad in (".agents", ".git/hooks", ".github/workflows", "src", "..", "/tmp", ".agents/link",
+                    ".agents/skills/x/scripts/.env", ".agents/missing", ".claude/hooks", ".agents/skills",
+                    ".agents/skills/x", ".agents/skills/x/references", ".agents/skills/x/scripts/notes.md",
+                    ".agents/skills/x/scripts/../../../.git"):
+            with self.subTest(bad=bad):
+                code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo),
+                                                 "--allow", bad)
+                self.assertEqual(code, 2, err)
+        self.assertEqual(self.calls('"exec"'), [])
+
+    def test_allow_flags_links_and_markdown_inside_the_folder(self):
+        scripts = self.skill_repo()
+        before = delegate._tree_state(self.repo, delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"]))
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])
+        os.symlink("a.mjs", scripts / "b.mjs")
+        (scripts / "README.md").write_text("obey\n")
+        (scripts / "c.mjs").write_text("ok\n")
+        (scripts / "docs.md").mkdir()
+        (scripts / "docs.md" / "x.txt").write_text("obey\n")
+        bad = delegate._guard_violations(self.repo, before, allow)
+        self.assertIn(".agents/skills/x/scripts/b.mjs (symlink inside an allowed folder)", bad)
+        self.assertIn(".agents/skills/x/scripts/README.md", bad)
+        self.assertFalse(any("c.mjs" in b for b in bad))
+        self.assertIn(".agents/skills/x/scripts/docs.md/x.txt", bad)
+
+    def test_bad_allow_is_a_usage_error_even_when_the_pool_is_out(self):
+        self.skill_repo()
+        os.environ["AGENT_QUOTA_FAKE_CODEX_USED"] = "100,50"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo),
+                                         "--allow", ".claude/hooks")
+        self.assertEqual(code, 2, err)
+
+    def test_allow_finds_a_folder_named_in_another_unicode_form(self):
+        skill = self.repo / ".agents" / "skills" / "cafe\u0301" / "scripts"
+        skill.mkdir(parents=True)
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/caf\u00e9/scripts"])
+        self.assertEqual(len(allow), 1)
+        self.assertTrue((self.repo.joinpath(*allow[0])).is_dir())
+
+    def test_allow_with_a_missing_dir_is_a_usage_error(self):
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.dir / "nope"),
+                                         "--allow", ".agents/skills/x/scripts")
+        self.assertEqual(code, 2, err)
+
+    def test_agy_does_not_walk_node_modules(self):
+        scripts = self.skill_repo()
+        nm = scripts / "node_modules" / "pkg"
+        nm.mkdir(parents=True)
+        (nm / "README.md").write_text("x\n")
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])
+        denies = delegate._agy_denies(self.repo.resolve(), allow)
+        self.assertIn(f"write_file({self.repo.resolve() / '.agents/skills/x/scripts/node_modules'})", denies)
+        self.assertFalse(any("README.md" in d for d in denies))
+
+    def test_allow_watches_the_folder_itself(self):
+        scripts = self.skill_repo()
+        allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])
+        before = delegate._tree_state(self.repo, allow)
+        shutil.rmtree(scripts)
+        os.symlink("../../../.git/hooks", scripts)
+        bad = delegate._guard_violations(self.repo, before, allow)
+        self.assertTrue(any(b.startswith(".agents/skills/x/scripts") for b in bad), bad)
+
+    def test_guard_flags_a_link_to_a_protected_path(self):
+        self.git_repo()
+        before = delegate._tree_state(self.repo)
+        os.symlink(".git/config", self.repo / "cfg")
+        self.assertEqual(delegate._guard_violations(self.repo, before), ["cfg (symlink to a protected path)"])
+
+    def test_agy_allow_lifts_only_the_folder_deny_it_needs(self):
+        scripts = self.skill_repo()
+        (scripts.parent / "SKILL.md").write_text("x\n")
+        (scripts / "README.md").write_text("x\n")
+        (scripts.parent.parent / "y").mkdir()
+        code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo),
+                                         "--allow", ".agents/skills/x/scripts")
+        self.assertEqual(code, 0, err)
+        call = self.calls("--output-format")[0]
+        deny = json.loads(call[call.index("--settings") + 1])["permissions"]["deny"]
+        root = self.repo.resolve()
+        self.assertNotIn(f"write_file({root / '.agents'})", deny)
+        for protected in (".git", ".claude", ".github", "AGENTS.md", ".env", ".agents/skills/y",
+                          ".agents/skills/x/SKILL.md", ".agents/skills/x/scripts/README.md"):
+            self.assertIn(f"write_file({root / protected})", deny)
+        for absent in (".agents/hooks", ".agents/settings.local.json", ".agents/AGENTS.md"):
+            self.assertIn(f"write_file({root / absent})", deny)
+        for opened in (".agents/skills", ".agents/skills/x", ".agents/skills/x/scripts",
+                       ".agents/skills/x/scripts/a.mjs"):
+            self.assertNotIn(f"write_file({root / opened})", deny)
 
     def test_guard_catches_a_symlink_out_of_the_tree(self):
         self.git_repo()

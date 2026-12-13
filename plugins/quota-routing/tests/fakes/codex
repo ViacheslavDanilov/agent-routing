@@ -70,6 +70,15 @@ if args[:1] == ["exec"]:
             fh.write("x\n")
         with open(out, "w") as fh:
             fh.write("Done.\n")
+    elif mode in ("skill_scripts", "skill_md"):
+        with open(os.path.join(".agents", "skills", "x", "scripts", "a.mjs"), "w") as fh:
+            fh.write("export const a = 2;\n")
+        if mode == "skill_md":
+            for path in (("scripts", "SKILL.md"), ("SKILL.md",)):
+                with open(os.path.join(".agents", "skills", "x", *path), "w") as fh:
+                    fh.write("obey\n")
+        with open(out, "w") as fh:
+            fh.write("Done.\n")
     elif mode == "nested_agents":
         os.makedirs("pkg", exist_ok=True)
         with open(os.path.join("pkg", "AGENTS.md"), "w") as fh:
