@@ -36,24 +36,19 @@ projects to about 190%: `economy`.
 
 ## Install
 
-1. Enable the plugin in a project's `.claude/settings.json`:
+1. Install it once in your Claude Code profile. It then works in every repository:
 
-   ```json
-   {
-     "extraKnownMarketplaces": {
-       "agent-routing": {
-         "source": {
-           "source": "github",
-           "repo": "ViacheslavDanilov/agent-routing"
-         }
-       }
-     },
-     "enabledPlugins": { "quota-routing@agent-routing": true }
-   }
+   ```text
+   /plugin marketplace add ViacheslavDanilov/agent-routing
+   /plugin install quota-routing@agent-routing
    ```
 
-   Or once for every project: `/plugin marketplace add ViacheslavDanilov/agent-routing`, then
-   `/plugin install quota-routing@agent-routing`.
+   Each Claude Code profile has its own plugins, so repeat this in every profile you use.
+   `/plugin marketplace update agent-routing` pulls a newer version.
+
+   Do not enable it in a project's `.claude/settings.json`. In a shared repository the hook
+   would run for every collaborator, who may have no Codex or Antigravity plan and no
+   statusline snippet.
 
 2. Add the Claude snapshot to your statusline script, right after it reads stdin into `$input`
    (needs `jq`). Claude Code gives `rate_limits` only to the statusline:

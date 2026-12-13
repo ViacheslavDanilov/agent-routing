@@ -22,7 +22,11 @@ Find and note:
   `.claude/skills/`, `.claude/agents/`, `.claude/settings.json`. Note what already exists. Do
   not duplicate it.
 - Which other plans the owner has: `command -v codex agy`. The `quota-routing` plugin uses
-  whichever is installed and signed in; see "Quota-aware routing" in `ROUTING.md`.
+  whichever is installed and signed in; see "Quota-aware routing" in `ROUTING.md`. The owner
+  installs the plugin once in their own Claude Code profile, not per project: never add it to
+  the project's settings. A shared repository would then run its hook for every collaborator,
+  who may have none of these plans. If `agent-quota` is not on the PATH, say in step 7 that the
+  plugin is not installed and give the two install commands from its README.
 - Scripts that already call another model, such as `scripts/agents/codex.sh`. The plugin's
   `delegate` replaces them; list them in step 7 so the owner can decide to remove them.
 - Git conventions: branch rules, commit format, pull request format, and which step merges (after
@@ -66,8 +70,7 @@ exist.
 Draft in your head or in the scratchpad, not in the project:
 
 - `.claude/settings.json` from `templates/settings.json`. If the file exists, add only the
-  `model`, `effortLevel`, `extraKnownMarketplaces` and `enabledPlugins` keys and keep
-  everything else. The last two enable the `quota-routing` plugin.
+  `model` and `effortLevel` keys and keep everything else.
 - `.claude/agents/planner.md`, `crafter.md`, `reviewer.md`, `runner.md` from `templates/agents/`.
   Fill every `<placeholder>`: project name, conventions file, review skill, commands, high-risk
   paths. Drop an agent when its row is dropped. Prefix the names with the project if the owner

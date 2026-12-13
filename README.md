@@ -31,6 +31,19 @@ Read <kit-dir>/ADOPT.md and adapt the routing to this project
 The agent inspects the project, shows an adapted table, and waits for your confirmation before it
 writes anything. It never changes your global settings.
 
+## Install the plugin once
+
+The `quota-routing` plugin is installed once in your Claude Code profile and then works in every
+repository, with or without the kit:
+
+```text
+/plugin marketplace add ViacheslavDanilov/agent-routing
+/plugin install quota-routing@agent-routing
+```
+
+Do not enable it in a project's `.claude/settings.json`: in a shared repository its hook would
+run for every collaborator. The statusline step is in `plugins/quota-routing/README.md`.
+
 ## Flow
 
 ```mermaid
@@ -88,14 +101,14 @@ sequenceDiagram
 | ---------------------------------- | ----------------------------------------------------------------- |
 | `ADOPT.md`                         | Steps for an agent adapting the kit to a project                  |
 | `ROUTING.md`                       | Principles, role table, rules, hand-off files, task cleanup       |
-| `templates/settings.json`          | Project `model`, `effortLevel` and the plugin                     |
+| `templates/settings.json`          | Project `model` and `effortLevel`                                 |
 | `templates/BRIEF.md`               | Skeleton the orchestrator fills once per task, then deletes       |
 | `templates/STATUS.md`              | Skeleton updated after every step, then deleted with the brief    |
 | `templates/agents/*.md`            | Planner, crafter, reviewer and runner with placeholders           |
 | `GITHUB-SETTINGS.md`               | GitHub repository standard (merging, protection, Actions, labels) |
 | `scripts/apply-github-standard.sh` | Applies that standard to one repository                           |
 | `plugins/quota-routing/`           | Quota-aware routing plugin; see its `README.md`                   |
-| `.claude-plugin/marketplace.json`  | Lets projects install the plugin from this repository             |
+| `.claude-plugin/marketplace.json`  | Lets Claude Code install the plugin from this repository          |
 
 ## Worked example
 
