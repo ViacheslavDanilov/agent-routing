@@ -1,0 +1,482 @@
+"""Tests for the quota-routing plugin. Run: python3 -I -m unittest discover -s tests -v
+
+The vendor CLIs are replaced by tests/fakes/{codex,agy}; nothing here spends real quota.
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+
+from quota_routing import cli, delegate, policy, sensors, store  # noqa: E402
+
+FIX = ROOT / "tests" / "fixtures"
+FAKES = ROOT / "tests" / "fakes"
+DAY = 86400
+
+
+class Isolated(unittest.TestCase):
+    """Each test gets its own state dir and config, and only the fake CLIs on PATH."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        env = {
+            "AGENT_QUOTA_HOME": str(self.dir / "state"),
+            "AGENT_QUOTA_CONFIG": str(self.dir / "config.json"),
+            "PATH": f"{FAKES}:/usr/bin:/bin",
+            "CODEX_HOME": str(self.dir / "codex-home"),
+        }
+        self.env = mock.patch.dict(os.environ, env)
+        self.env.start()
+        for k in [k for k in os.environ if k.startswith("AGENT_QUOTA_FAKE_")]:
+            del os.environ[k]
+        self.cfg = policy.load_config()
+        spawn = mock.patch.object(cli, "_spawn_refresh")
+        self.spawned = spawn.start()
+        self.addCleanup(spawn.stop)
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def window(self, name, used, resets_in, length=None):
+        length = length or (sensors.FIVE_HOURS if name == "5h" else sensors.SEVEN_DAYS)
+        return {"name": name, "used": used, "resets_at": time.time() + resets_in, "length": length}
+
+    def reading(self, pool, windows, status="ok", flags=None):
+        return {"pool": pool, "status": status, "observed_at": int(time.time()), "reason": None,
+                "flags": flags or {}, "windows": windows}
+
+
+# --- parsing the vendors' reports ----------------------------------------------------------------
+
+
+class ParseAgy(Isolated):
+    def test_real_output(self):
+        data = json.loads((FIX / "agy_usage.json").read_text())
+        now = 1797200000  # 2026-12-13, before every reset in the fixture
+        out = sensors.parse_agy(data, now)
+        self.assertEqual(set(out), {"agy-gemini", "agy-claude"})
+        week = {w["name"]: w for w in out["agy-claude"]["windows"]}["7d"]
+        self.assertAlmostEqual(week["used"], 4.3, delta=0.5)
+        self.assertEqual(week["length"], sensors.SEVEN_DAYS)
+
+    def test_missing_reset_on_a_used_bucket_is_unknown(self):
+        data = json.loads((FIX / "agy_usage.json").read_text())
+        b = data["command"]["data"]["groups"][0]["buckets"][0]
+        b["remaining_fraction"] = 0.5
+        b.pop("reset_time")
+        with self.assertRaises(ValueError):
+            sensors.parse_agy(data, 1797200000)
+
+    def test_missing_reset_on_an_idle_bucket_is_fine(self):
+        data = json.loads((FIX / "agy_usage.json").read_text())
+        b = data["command"]["data"]["groups"][0]["buckets"][1]
+        b["remaining_fraction"] = 0.99
+        b.pop("reset_time")
+        out = sensors.parse_agy(data, 1797200000)
+        self.assertIsNone({w["name"]: w for w in out["agy-gemini"]["windows"]}["5h"]["resets_at"])
+
+    def test_missing_bucket_is_unknown(self):
+        data = json.loads((FIX / "agy_usage.json").read_text())
+        data["command"]["data"]["groups"][0]["buckets"].pop()
+        with self.assertRaises(ValueError):
+            sensors.parse_agy(data, 1797200000)
+
+    def test_cli_failure_makes_both_pools_unknown(self):
+        os.environ["AGENT_QUOTA_FAKE_AGY_USAGE"] = "fail"
+        out = sensors.read_agy()
+        self.assertEqual({r["status"] for r in out.values()}, {"unknown"})
+
+    def test_missing_cli(self):
+        os.environ["PATH"] = "/usr/bin:/bin"
+        out = sensors.read_agy()
+        self.assertEqual({r["status"] for r in out.values()}, {"missing"})
+
+
+class ParseCodex(Isolated):
+    def test_real_output(self):
+        result = json.loads((FIX / "codex_ratelimits.json").read_text())["result"]
+        windows, flags = sensors.parse_codex(result, now=1797160000)
+        names = {w["name"] for w in windows}
+        self.assertEqual(names, {"5h", "7d"})
+        self.assertEqual(flags["plan"], "plus")
+        self.assertTrue(flags["ordinary_usage_allowed"])
+
+    def test_usage_without_reset_is_rejected(self):
+        result = json.loads((FIX / "codex_ratelimits.json").read_text())["result"]
+        result["rateLimits"]["secondary"]["resetsAt"] = None
+        with self.assertRaises(ValueError):
+            sensors.parse_codex(result, now=1797160000)
+
+    def test_rolled_over_window_reads_zero(self):
+        result = json.loads((FIX / "codex_ratelimits.json").read_text())["result"]
+        later = result["rateLimits"]["secondary"]["resetsAt"] + 10
+        windows, _ = sensors.parse_codex(result, now=later)
+        self.assertTrue(all(w["used"] == 0 for w in windows))
+
+    def test_fake_app_server(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_USED"] = "40,20"
+        r = sensors.read_codex(timeout=10)
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual({w["name"]: w["used"] for w in r["windows"]}, {"5h": 40, "7d": 20})
+
+    def test_signed_out_is_unknown(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_RPC"] = "error"
+        r = sensors.read_codex(timeout=10)
+        self.assertEqual(r["status"], "unknown")
+        self.assertIn("not logged in", r["reason"])
+
+    def test_hang_times_out(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_RPC"] = "hang"
+        started = time.monotonic()
+        r = sensors.read_codex(timeout=2)
+        self.assertEqual(r["status"], "unknown")
+        self.assertLess(time.monotonic() - started, 8)
+
+
+class ClaudeSnapshot(Isolated):
+    def statusline(self, five, week, resets_in=3 * DAY):
+        now = int(time.time())
+        return json.dumps({"rate_limits": {
+            "five_hour": {"used_percentage": five, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": week, "resets_at": now + resets_in},
+        }})
+
+    def test_no_snapshot_is_unknown(self):
+        self.assertEqual(sensors.read_claude(1800)["status"], "unknown")
+
+    def test_record_and_read(self):
+        self.assertTrue(sensors.record_claude(self.statusline(12, 55)))
+        r = sensors.read_claude(1800)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual({w["name"]: w["used"] for w in r["windows"]}, {"5h": 12, "7d": 55})
+
+    def test_input_without_rate_limits_keeps_the_old_snapshot(self):
+        sensors.record_claude(self.statusline(12, 55))
+        self.assertFalse(sensors.record_claude('{"model": {}}'))
+        self.assertFalse(sensors.record_claude("not json"))
+        self.assertEqual(sensors.read_claude(1800)["status"], "ok")
+
+    def test_old_snapshot_is_stale_but_keeps_numbers(self):
+        sensors.record_claude(self.statusline(12, 55), now=time.time() - 7200)
+        r = sensors.read_claude(1800)
+        self.assertEqual(r["status"], "stale")
+        self.assertEqual(len(r["windows"]), 2)
+
+    def test_statusline_snippet_in_record_claude_cli(self):
+        proc = subprocess.run([sys.executable, "-I", str(ROOT / "bin" / "agent-quota"), "record-claude"],
+                              input=self.statusline(1, 2), text=True, capture_output=True, env=os.environ)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sensors.read_claude(1800)["status"], "ok")
+
+
+# --- states ------------------------------------------------------------------------------------
+
+
+class States(Isolated):
+    def state(self, pool, windows, **kw):
+        return policy.pool_state(self.reading(pool, windows, **kw), self.cfg, {})[0]
+
+    def test_owner_example_claude_55_percent_after_two_days_is_economy(self):
+        # 2 of 7 days gone, 55% used: on pace for ~190% by the reset.
+        self.assertEqual(self.state("claude", [self.window("5h", 10, 3600), self.window("7d", 55, 5 * DAY)]),
+                         "economy")
+
+    def test_fresh_reset_with_little_use_is_surplus(self):
+        self.assertEqual(self.state("codex", [self.window("5h", 1, 3600), self.window("7d", 8, 5.5 * DAY)]),
+                         "surplus")
+
+    def test_early_spike_is_not_treated_as_runaway(self):
+        # 6 hours into the week, 10% used: raw pace says 280%, the floor keeps it at 40%.
+        self.assertEqual(self.state("codex", [self.window("7d", 10, 7 * DAY - 6 * 3600)]), "surplus")
+
+    def test_on_pace_is_normal(self):
+        self.assertEqual(self.state("codex", [self.window("5h", 20, 3600), self.window("7d", 45, 3.5 * DAY)]),
+                         "normal")
+
+    def test_orchestrator_turns_economy_earlier(self):
+        w = [self.window("5h", 72, 3600), self.window("7d", 30, 4 * DAY)]
+        self.assertEqual(self.state("claude", w), "economy")
+        self.assertEqual(self.state("codex", w), "normal")
+
+    def test_orchestrator_critical(self):
+        self.assertEqual(self.state("claude", [self.window("5h", 91, 3600), self.window("7d", 50, 4 * DAY)]),
+                         "critical")
+
+    def test_exhausted_by_numbers_and_by_vendor_flag(self):
+        self.assertEqual(self.state("codex", [self.window("5h", 99, 3600)]), "exhausted")
+        self.assertEqual(self.state("codex", [self.window("5h", 10, 3600)], flags={"ordinary_usage_allowed": False}),
+                         "exhausted")
+
+    def test_mark_wins(self):
+        r = self.reading("codex", [self.window("7d", 1, 5 * DAY)])
+        marks = {"codex": {"until": time.time() + 600, "reason": "test"}}
+        self.assertEqual(policy.pool_state(r, self.cfg, marks)[0], "exhausted")
+
+    def test_unknown_and_missing_are_unavailable(self):
+        self.assertEqual(self.state("codex", [], status="unknown"), "unavailable")
+        self.assertEqual(self.state("codex", [], status="missing"), "unavailable")
+
+    def test_disabled_in_config(self):
+        cfg = dict(self.cfg, disabled=["codex"])
+        r = self.reading("codex", [self.window("7d", 1, 5 * DAY)])
+        self.assertEqual(policy.pool_state(r, cfg, {})[0], "unavailable")
+
+    def test_stale_reading_never_reads_as_surplus(self):
+        self.assertEqual(self.state("codex", [self.window("7d", 1, 5 * DAY)], status="stale"), "normal")
+
+    def test_user_config_merges_over_defaults(self):
+        Path(os.environ["AGENT_QUOTA_CONFIG"]).write_text(json.dumps(
+            {"thresholds": {"surplus": {"weekly_projected": 10}}}))
+        cfg = policy.load_config()
+        self.assertEqual(cfg["thresholds"]["surplus"]["weekly_projected"], 10)
+        self.assertEqual(cfg["thresholds"]["surplus"]["five_hour_used"], 50)
+
+    def test_marks_expire(self):
+        store.set_mark("codex", time.time() + 60, "x")
+        self.assertIn("codex", store.active_marks())
+        self.assertNotIn("codex", store.active_marks(now=time.time() + 120))
+        self.assertTrue(store.clear_mark("codex"))
+
+
+class Routes(Isolated):
+    def st(self, claude, codex="normal", gemini="normal", agy_claude="normal"):
+        return {"claude": (claude, []), "codex": (codex, []), "agy-gemini": (gemini, []),
+                "agy-claude": (agy_claude, [])}
+
+    def test_economy_sends_implementation_to_the_pool_with_most_headroom(self):
+        r = policy.route(self.st("economy", codex="normal", gemini="surplus"), self.cfg)
+        self.assertIn("delegate agy implement", r["implement"])
+        r = policy.route(self.st("economy", codex="surplus", gemini="surplus"), self.cfg)
+        self.assertIn("delegate codex implement", r["implement"])
+
+    def test_lapsed_codex_falls_to_gemini(self):
+        r = policy.route(self.st("economy", codex="unavailable"), self.cfg)
+        self.assertIn("agy implement", r["implement"])
+        self.assertIn("agy review", r["bug_hunt"])
+
+    def test_nothing_usable_keeps_work_in_the_session(self):
+        r = policy.route(self.st("economy", codex="unavailable", gemini="exhausted"), self.cfg)
+        self.assertIn("the session", r["implement"])
+        self.assertIn("/code-review", r["bug_hunt"])
+        self.assertIn("not run", r["second_opinion"])
+
+    def test_surplus_raises_effort(self):
+        r = policy.route(self.st("surplus"), self.cfg)
+        self.assertIn("xhigh", r["review"])
+
+    def test_critical_uses_the_claude_reserve_for_taste(self):
+        r = policy.route(self.st("critical"), self.cfg)
+        self.assertIn("claude-sonnet", r["taste"])
+        r = policy.route(self.st("critical", agy_claude="exhausted"), self.cfg)
+        self.assertIn("pause", r["taste"])
+
+    def test_critical_without_codex_plans_and_reviews_elsewhere(self):
+        r = policy.route(self.st("critical", codex="unavailable"), self.cfg)
+        self.assertNotIn("codex", r["plan"])
+        self.assertIn("agy review", r["review"])
+        r = policy.route(self.st("critical", codex="unavailable", gemini="exhausted"), self.cfg)
+        self.assertIn("Sonnet", r["review"])
+
+    def test_corrupt_cache_reads_unknown(self):
+        store.write_json(sensors.readings_path(), {"at": int(time.time()), "readings": {
+            "codex": {"pool": "codex", "status": "ok", "observed_at": int(time.time()),
+                      "windows": [{"name": "5h", "used": "lots"}]}}})
+        self.assertEqual(sensors.collect(1800, cached_only=True)["codex"]["status"], "unknown")
+
+    def test_unknown_orchestrator_keeps_the_table(self):
+        r = policy.route(self.st("unavailable"), self.cfg)
+        self.assertIn("project table", r["implement"])
+
+
+# --- the hook ----------------------------------------------------------------------------------
+
+
+class Hook(Isolated):
+    def run_hook(self, event):
+        buf = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(event))), redirect_stdout(buf):
+            self.assertEqual(cli.cmd_hook(None), 0)
+        out = buf.getvalue().strip()
+        return json.loads(out) if out else None
+
+    def seed_cache(self, codex_used=8):
+        now = int(time.time())
+        r = self.reading("codex", [self.window("5h", 1, 3600), self.window("7d", codex_used, 5 * DAY)])
+        store.write_json(sensors.readings_path(), {"at": now, "readings": {"codex": r}})
+
+    def test_session_start_injects_and_prompts_stay_quiet_until_a_change(self):
+        self.seed_cache()
+        first = self.run_hook({"hook_event_name": "SessionStart", "session_id": "s1"})
+        ctx = first["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(first["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("Route now", ctx)
+        self.assertIsNone(self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s1"}))
+        self.seed_cache(codex_used=99)
+        changed = self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s1"})
+        self.assertIn("Quota state changed", changed["hookSpecificOutput"]["additionalContext"])
+
+    def test_hook_survives_garbage(self):
+        buf = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO("{not json")), redirect_stdout(buf):
+            self.assertEqual(cli.cmd_hook(None), 0)
+
+    def test_hook_survives_an_internal_error(self):
+        with mock.patch.object(policy, "states", side_effect=RuntimeError("boom")):
+            self.assertIsNone(self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s2"}))
+        errors = (store.state_dir() / "errors.jsonl").read_text()
+        self.assertIn("boom", errors)
+
+    def test_hook_cli_end_to_end_is_fast_with_a_fresh_cache(self):
+        self.seed_cache()
+        started = time.monotonic()
+        proc = subprocess.run([sys.executable, "-I", str(ROOT / "bin" / "agent-quota"), "hook"],
+                              input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s3"}),
+                              text=True, capture_output=True, env=os.environ, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn("additionalContext", proc.stdout)
+
+
+# --- delegate ----------------------------------------------------------------------------------
+
+
+class Delegate(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.dir / "repo"
+        self.repo.mkdir()
+        self.brief = self.repo / "BRIEF.md"
+        self.brief.write_text("Goal: add mul().\n")
+        self.trace = self.dir / "trace.jsonl"
+        os.environ["AGENT_QUOTA_FAKE_CODEX_TRACE"] = str(self.trace)
+        os.environ["AGENT_QUOTA_FAKE_AGY_TRACE"] = str(self.trace)
+
+    def run_delegate(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), mock.patch("sys.stderr", err):
+            code = delegate.main(list(argv))
+        return code, out.getvalue().strip(), err.getvalue()
+
+    def calls(self, word):
+        if not self.trace.exists():
+            return []
+        return [json.loads(x) for x in self.trace.read_text().splitlines() if word in x]
+
+    def test_codex_implement_success(self):
+        code, out, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(out).read_text().startswith("Changed"))
+        exec_call = self.calls('"exec"')[0]
+        self.assertIn("workspace-write", exec_call)
+        self.assertNotIn("danger-full-access", exec_call)
+        ledger = [json.loads(x) for x in (store.state_dir() / "ledger.jsonl").read_text().splitlines()]
+        self.assertTrue(ledger[-1]["ok"])
+
+    def test_codex_review_is_read_only(self):
+        code, _, err = self.run_delegate("codex", "review", "--base", "main", "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+        call = self.calls('"review"')[0]
+        self.assertIn("sandbox_mode=read-only", call)
+
+    def test_codex_plan_is_read_only(self):
+        code, _, err = self.run_delegate("codex", "plan", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+        call = self.calls('"exec"')[0]
+        self.assertEqual(call[call.index("-s") + 1], "read-only")
+
+    def test_codex_limit_failure_exits_3_and_marks_the_pool(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "limit"
+        code, out, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertIn("codex", store.active_marks())
+
+    def test_codex_empty_report_without_limit_text_exits_3_unmarked(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_EXEC"] = "empty"
+        code, _, _ = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertNotIn("codex", store.active_marks())
+
+    def test_exhausted_pool_never_starts_a_run(self):
+        os.environ["AGENT_QUOTA_FAKE_CODEX_USED"] = "100,50"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertEqual(self.calls('"exec"'), [])
+
+    def test_marked_pool_never_starts_a_run(self):
+        store.set_mark("codex", time.time() + 600, "test")
+        code, _, _ = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertEqual(self.calls('"exec"'), [])
+
+    def test_missing_cli_exits_3(self):
+        os.environ["PATH"] = "/usr/bin:/bin"
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("not installed", err)
+
+    def test_agy_implement_success_and_permissions(self):
+        code, out, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+        call = self.calls('"-p"')[0]
+        settings = json.loads(call[call.index("--settings") + 1])
+        self.assertIn("command(*)", settings["permissions"]["deny"])
+        self.assertIn(f"write_file({self.repo.resolve() / '.git'})", settings["permissions"]["deny"])
+        self.assertEqual(call[call.index("--mode") + 1], "accept-edits")
+        self.assertEqual(call[call.index("--model") + 1], "gemini-4-neon-high")
+        self.assertTrue(Path(out).read_text().startswith("Done"))
+
+    def test_agy_denied_action_exits_3(self):
+        os.environ["AGENT_QUOTA_FAKE_AGY_RUN"] = "denied"
+        code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 3)
+        self.assertIn("denied", err)
+        self.assertNotIn("agy-gemini", store.active_marks())
+
+    def test_agy_quota_error_marks_the_right_pool(self):
+        os.environ["AGENT_QUOTA_FAKE_AGY_RUN"] = "quota"
+        code, _, _ = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo),
+                                       "--model", "claude-sonnet-5-5-high")
+        self.assertEqual(code, 3)
+        self.assertIn("agy-claude", store.active_marks())
+        self.assertNotIn("agy-gemini", store.active_marks())
+
+    def test_agy_review_inlines_files_and_allows_no_tools(self):
+        diff = self.dir / "diff.patch"
+        diff.write_text("--- a\n+++ b\n")
+        code, out, err = self.run_delegate("agy", "review", str(diff), str(self.brief))
+        self.assertEqual(code, 0, err)
+        call = self.calls('"-p"')[0]
+        prompt = call[call.index("-p") + 1]
+        self.assertIn("+++ b", prompt)
+        self.assertIn("Goal: add mul()", prompt)
+        settings = json.loads(call[call.index("--settings") + 1])
+        self.assertEqual(settings["toolPermission"], "strict")
+        self.assertNotIn("allow", settings["permissions"])
+
+    def test_codex_model_prefers_the_newest_listed(self):
+        home = Path(os.environ["CODEX_HOME"])
+        home.mkdir()
+        (home / "models_cache.json").write_text(json.dumps({"models": [{"slug": "gpt-6.1-sol"}]}))
+        self.assertEqual(delegate._codex_model(self.cfg, None), "gpt-6.1-sol")
+        both = {"models": [{"slug": "gpt-6.2-sol"}, {"slug": "gpt-6.1-sol"}]}
+        (home / "models_cache.json").write_text(json.dumps(both))
+        self.assertEqual(delegate._codex_model(self.cfg, None), "gpt-6.2-sol")
+        self.assertEqual(delegate._codex_model(self.cfg, "x"), "x")
+
+
+if __name__ == "__main__":
+    unittest.main()

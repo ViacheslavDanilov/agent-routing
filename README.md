@@ -10,6 +10,8 @@ The kit gives you:
 - A hand-off protocol (`BRIEF.md` and `STATUS.md`) so a quota limit or an account switch loses
   nothing.
 - Instructions written for an agent that adapts all of this to a new project.
+- A plugin, `quota-routing`, that reads the live quota of the Claude, Codex and Antigravity plans,
+  tells the session which worker to use now, and runs Codex or Antigravity jobs headless.
 
 Work is routed by what it is, never by a guess at how hard it is. The role table, the rules and
 the working model (one session, one task) are in `ROUTING.md`.
@@ -86,12 +88,14 @@ sequenceDiagram
 | ---------------------------------- | ----------------------------------------------------------------- |
 | `ADOPT.md`                         | Steps for an agent adapting the kit to a project                  |
 | `ROUTING.md`                       | Principles, role table, rules, hand-off files, task cleanup       |
-| `templates/settings.json`          | Project `model` and `effortLevel`                                 |
+| `templates/settings.json`          | Project `model`, `effortLevel` and the plugin                     |
 | `templates/BRIEF.md`               | Skeleton the orchestrator fills once per task, then deletes       |
 | `templates/STATUS.md`              | Skeleton updated after every step, then deleted with the brief    |
 | `templates/agents/*.md`            | Planner, crafter, reviewer and runner with placeholders           |
 | `GITHUB-SETTINGS.md`               | GitHub repository standard (merging, protection, Actions, labels) |
 | `scripts/apply-github-standard.sh` | Applies that standard to one repository                           |
+| `plugins/quota-routing/`           | Quota-aware routing plugin; see its `README.md`                   |
+| `.claude-plugin/marketplace.json`  | Lets projects install the plugin from this repository             |
 
 ## Worked example
 

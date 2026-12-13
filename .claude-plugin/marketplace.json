@@ -1,0 +1,16 @@
+{
+  "name": "agent-routing",
+  "owner": {
+    "name": "Viacheslav Danilov"
+  },
+  "plugins": [
+    {
+      "name": "quota-routing",
+      "source": "./plugins/quota-routing",
+      "description": "Quota-aware routing across Claude Code, Codex and Antigravity subscriptions"
+    }
+  ],
+  "metadata": {
+    "description": "Routing kit plugins: quota-aware model routing across Claude Code, Codex and Antigravity"
+  }
+}

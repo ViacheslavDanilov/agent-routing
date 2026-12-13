@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""A stand-in for the Codex CLI. Behaviour comes from environment variables:
+
+AGENT_QUOTA_FAKE_CODEX_USED     "5h,7d" used percents for app-server (default "1,8")
+AGENT_QUOTA_FAKE_CODEX_RPC      "ok" | "error" | "hang"
+AGENT_QUOTA_FAKE_CODEX_EXEC     "ok" | "empty" | "limit"
+AGENT_QUOTA_FAKE_CODEX_TRACE    file to append each argv to
+"""
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+trace = os.environ.get("AGENT_QUOTA_FAKE_CODEX_TRACE")
+if trace:
+    with open(trace, "a") as fh:
+        fh.write(json.dumps(args) + "\n")
+
+now = int(time.time())
+if args[:1] == ["app-server"]:
+    mode = os.environ.get("AGENT_QUOTA_FAKE_CODEX_RPC", "ok")
+    five, week = (float(x) for x in os.environ.get("AGENT_QUOTA_FAKE_CODEX_USED", "1,8").split(","))
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if mode == "hang":
+            time.sleep(60)
+        if msg.get("id") == 1:
+            print(json.dumps({"id": 1, "result": {"userAgent": "fake"}}), flush=True)
+        elif msg.get("id") == 2:
+            if mode == "error":
+                print(json.dumps({"id": 2, "error": {"code": -1, "message": "not logged in"}}), flush=True)
+                continue
+            limits = {
+                "limitId": "codex",
+                "primary": {"usedPercent": five, "windowDurationMins": 300, "resetsAt": now + 3600},
+                "secondary": {"usedPercent": week, "windowDurationMins": 10080, "resetsAt": now + 5 * 86400},
+                "planType": "plus",
+                "rateLimitReachedType": "primary" if five >= 100 else None,
+                "spendControlReached": False,
+            }
+            print(json.dumps({"id": 2, "result": {"ordinaryUsageAllowed": five < 100, "rateLimits": limits}}),
+                  flush=True)
+    sys.exit(0)
+
+if args[:1] == ["exec"]:
+    mode = os.environ.get("AGENT_QUOTA_FAKE_CODEX_EXEC", "ok")
+    out = args[args.index("-o") + 1]
+    if mode == "ok":
+        with open(out, "w") as fh:
+            fh.write("Changed calc.py. Check printed ok.\n")
+    elif mode == "limit":
+        print("ERROR: You've hit your usage limit. Try again later.", file=sys.stderr)
+    sys.exit(0)  # Codex can exit 0 after an error
+
+sys.exit(2)

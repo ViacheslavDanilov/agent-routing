@@ -1,0 +1,364 @@
+"""Read each subscription's own usage report. No estimates from logs or token counts.
+
+A reading is a dict:
+
+    {"pool": "codex", "status": "ok" | "stale" | "unknown" | "missing",
+     "observed_at": <epoch>, "reason": <str or None>, "flags": {...},
+     "windows": [{"name": "5h" | "7d", "used": <0..100>, "resets_at": <epoch or None>,
+                  "length": <seconds>}]}
+
+`missing` means the CLI is not installed. `unknown` means it is installed but gave no usable
+numbers (signed out, lapsed plan, format change, timeout): the planner treats both as
+unavailable, so a lapsed subscription drops out of routing without breaking anything.
+"""
+
+from __future__ import annotations
+
+import calendar
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import time
+
+from . import store
+
+FIVE_HOURS = 5 * 3600
+SEVEN_DAYS = 7 * 86400
+POOLS = ("claude", "codex", "agy-gemini", "agy-claude")
+
+# agy pool names, as `agy usage --json` reports them.
+AGY_GROUPS = {"Gemini Models": "agy-gemini", "Claude and GPT models": "agy-claude"}
+
+
+def _reading(pool, status, *, windows=None, reason=None, flags=None, observed_at=None):
+    return {
+        "pool": pool,
+        "status": status,
+        "observed_at": int(observed_at if observed_at is not None else time.time()),
+        "reason": reason,
+        "flags": flags or {},
+        "windows": windows or [],
+    }
+
+
+def _window(name, used, resets_at, length, now):
+    used = float(used)
+    if not 0 <= used <= 100.5:
+        raise ValueError(f"used {used} out of range")
+    if resets_at is not None and resets_at <= now:
+        # The window reset after the vendor reported it, so its usage is back to zero.
+        return {"name": name, "used": 0.0, "resets_at": None, "length": length, "rolled_over": True}
+    return {"name": name, "used": min(used, 100.0), "resets_at": resets_at, "length": length}
+
+
+def _clean_env():
+    """The vendor CLIs handle their own logins. Keep API keys and endpoint overrides out."""
+    keep = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "CODEX_HOME")
+    env = {k: v for k, v in os.environ.items() if k in keep or k.startswith(("LC_", "XDG_", "AGENT_QUOTA_"))}
+    return env
+
+
+def _kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_cmd(args, timeout, stdin_text=None):
+    """Run a command in its own process group. Returns (returncode or None on timeout, out, err)."""
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        env=_clean_env(),
+    )
+    try:
+        out, err = proc.communicate(stdin_text, timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        out, err = proc.communicate()
+        return None, out, err
+    finally:
+        _kill_group(proc)
+
+
+# --- Claude: the statusline writes its stdin `rate_limits` to a file ------------------------------
+
+
+def claude_snapshot_path():
+    return store.state_dir() / "claude.json"
+
+
+def read_claude(max_age_s, now=None):
+    now = time.time() if now is None else now
+    path = claude_snapshot_path()
+    data = store.read_json(path)
+    if data is None:
+        return _reading("claude", "unknown", reason="no statusline snapshot yet (see README: statusline)")
+    try:
+        observed = float(data.get("at") or path.stat().st_mtime)
+        if observed > now + 60:
+            raise ValueError("snapshot is from the future")
+        limits = data["rate_limits"]
+        windows = []
+        for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
+            w = limits.get(key)
+            if w is None:
+                continue
+            resets = w.get("resets_at")
+            resets = float(resets) if resets is not None else None
+            windows.append(_window(name, w["used_percentage"], resets, length, now))
+        if not windows:
+            raise ValueError("no windows in snapshot")
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        return _reading("claude", "unknown", reason=f"bad statusline snapshot: {exc}")
+    status = "ok" if now - observed <= max_age_s else "stale"
+    return _reading("claude", status, windows=windows, observed_at=observed,
+                    reason=None if status == "ok" else f"snapshot {int((now - observed) / 60)} min old")
+
+
+def record_claude(statusline_json: str, now=None) -> bool:
+    """Save the statusline's `rate_limits`. Returns False when the input has none."""
+    try:
+        data = json.loads(statusline_json)
+        limits = data.get("rate_limits")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(limits, dict) or not (limits.get("five_hour") or limits.get("seven_day")):
+        return False
+    store.write_json(claude_snapshot_path(),
+                     {"at": int(time.time() if now is None else now), "rate_limits": limits})
+    return True
+
+
+# --- Codex: `codex app-server`, JSON-RPC `account/rateLimits/read` -------------------------------
+
+
+def _codex_exchange(timeout):
+    """Returns the `account/rateLimits/read` result, or raises RuntimeError."""
+    proc = subprocess.Popen(
+        ["codex", "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=_clean_env(),
+    )
+
+    def send(msg):
+        proc.stdin.write((json.dumps(msg) + "\n").encode())
+        proc.stdin.flush()
+
+    def messages():
+        """Yield each JSON line as it arrives; raw reads keep select() honest."""
+        fd = proc.stdout.fileno()
+        pending = b""
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise RuntimeError(f"codex app-server gave no answer in {timeout}s")
+            ready, _, _ = select.select([fd], [], [], min(left, 1.0))
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise RuntimeError("codex app-server closed its output")
+            pending += chunk
+            if len(pending) > 4_000_000:
+                raise RuntimeError("codex app-server sent too much output")
+            *lines, pending = pending.split(b"\n")
+            for line in lines:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+    deadline = time.monotonic() + timeout
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "agent-quota", "version": "0.1"}}})
+        for msg in messages():
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"initialize failed: {msg['error'].get('message', '?')}")
+                send({"jsonrpc": "2.0", "method": "initialized"})
+                send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
+            elif msg.get("id") == 2:
+                if "error" in msg:
+                    raise RuntimeError(f"rateLimits/read failed: {msg['error'].get('message', '?')}")
+                return msg["result"]
+        raise RuntimeError("codex app-server gave no answer")
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        _kill_group(proc)
+        proc.wait()
+        proc.stdout.close()
+
+
+def parse_codex(result, now=None):
+    now = time.time() if now is None else now
+    limits = result.get("rateLimits")
+    if not isinstance(limits, dict):
+        raise ValueError("no rateLimits")
+    windows = []
+    for key in ("primary", "secondary"):
+        w = limits.get(key)
+        if not w:
+            continue
+        mins = int(w["windowDurationMins"])
+        name = "5h" if mins == 300 else "7d" if mins == 10080 else f"{mins // 60}h"
+        resets = w.get("resetsAt")
+        if resets is None and float(w["usedPercent"]) > 0:
+            raise ValueError(f"{key} has usage but no reset time")
+        windows.append(_window(name, w["usedPercent"], float(resets) if resets else None, mins * 60, now))
+    if not windows:
+        raise ValueError("no windows")
+    credits = (result.get("rateLimitResetCredits") or {}).get("availableCount")
+    flags = {
+        "plan": limits.get("planType"),
+        "ordinary_usage_allowed": result.get("ordinaryUsageAllowed"),
+        "limit_reached": limits.get("rateLimitReachedType"),
+        "spend_control_reached": limits.get("spendControlReached"),
+        "free_resets": credits,
+    }
+    return windows, flags
+
+
+def read_codex(timeout=20, now=None):
+    if shutil.which("codex") is None:
+        return _reading("codex", "missing", reason="codex CLI not installed")
+    try:
+        result = _codex_exchange(timeout)
+        windows, flags = parse_codex(result, now)
+    except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
+        return _reading("codex", "unknown", reason=str(exc)[:200])
+    return _reading("codex", "ok", windows=windows, flags=flags)
+
+
+# --- Antigravity: `agy usage --json`, which spends no model quota --------------------------------
+
+
+def _iso(ts):
+    return float(calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")))
+
+
+def parse_agy(data, now=None):
+    """Returns {pool: reading}. Raises ValueError when the format is not what we know."""
+    now = time.time() if now is None else now
+    groups = data["command"]["data"]["groups"]
+    out = {}
+    for group in groups:
+        pool = AGY_GROUPS.get(group.get("name"))
+        if pool is None:
+            continue
+        windows = []
+        for bucket in group["buckets"]:
+            kind = bucket["window"]
+            name, length = {"5h": ("5h", FIVE_HOURS), "weekly": ("7d", SEVEN_DAYS)}[kind]
+            frac = float(bucket["remaining_fraction"])
+            used = (1 - frac) * 100
+            reset = bucket.get("reset_time")
+            if reset:
+                reset = _iso(reset)
+            elif used >= 5:
+                # agy leaves out the reset time only on a barely used bucket. More usage and
+                # no reset time is a format we do not know.
+                raise ValueError(f"{pool} {name}: {used:.0f}% used and no reset time")
+            windows.append(_window(name, used, reset or None, length, now))
+        if {w["name"] for w in windows} != {"5h", "7d"}:
+            raise ValueError(f"{pool}: expected a 5h and a weekly bucket")
+        out[pool] = _reading(pool, "ok", windows=windows, observed_at=now)
+    if not out:
+        raise ValueError("no known pools")
+    return out
+
+
+def read_agy(timeout=30, now=None):
+    pools = ("agy-gemini", "agy-claude")
+    if shutil.which("agy") is None:
+        return {p: _reading(p, "missing", reason="agy CLI not installed") for p in pools}
+    code, out, _ = run_cmd(["agy", "usage", "--json"], timeout)
+    try:
+        if code != 0:
+            raise ValueError("timed out" if code is None else f"exit {code}")
+        data = json.loads(out)
+        if data.get("status") != "SUCCESS":
+            raise ValueError(f"status {data.get('status')}")
+        found = parse_agy(data, now)
+    except (ValueError, KeyError, TypeError) as exc:
+        return {p: _reading(p, "unknown", reason=f"agy usage: {exc}"[:200]) for p in pools}
+    for p in pools:
+        found.setdefault(p, _reading(p, "unknown", reason="pool not in agy usage"))
+    return found
+
+
+# --- all of them -------------------------------------------------------------------------------
+
+
+def readings_path():
+    return store.state_dir() / "readings.json"
+
+
+def refresh(max_age_s, timeout=20):
+    """Read the external pools now and cache them. Claude comes from its snapshot file."""
+    import concurrent.futures as cf
+
+    with cf.ThreadPoolExecutor(max_workers=2) as ex:
+        codex_f = ex.submit(read_codex, timeout)
+        agy_f = ex.submit(read_agy, timeout)
+        readings = {"codex": codex_f.result(), **agy_f.result()}
+    store.write_json(readings_path(), {"at": int(time.time()), "readings": readings})
+    return collect(max_age_s, cached_only=True)
+
+
+def collect(max_age_s, cached_only=False, now=None):
+    """Every pool's reading: Claude from its snapshot, the rest from the cache.
+
+    A cached external reading older than max_age_s is marked stale. With cached_only=False and
+    no cache at all, the external pools are read now.
+    """
+    now = time.time() if now is None else now
+    cache = store.read_json(readings_path())
+    if not isinstance(cache, dict) and not cached_only:
+        return refresh(max_age_s)
+    readings = {"claude": read_claude(max_age_s, now)}
+    cached = (cache or {}).get("readings") or {}
+    for pool in POOLS[1:]:
+        r = cached.get(pool)
+        if not isinstance(r, dict):
+            readings[pool] = _reading(pool, "unknown", reason="not read yet")
+            continue
+        r = dict(r)
+        if r.get("status") == "ok" and now - r.get("observed_at", 0) > max_age_s:
+            r["status"] = "stale"
+            r["reason"] = f"read {int((now - r['observed_at']) / 60)} min ago"
+        # A window that reset since it was read is back to zero.
+        try:
+            r["windows"] = [
+                _window(w["name"], w["used"], w.get("resets_at"), w["length"], now) for w in r.get("windows", [])
+            ]
+        except (KeyError, TypeError, ValueError) as exc:
+            r = _reading(pool, "unknown", reason=f"bad cached reading: {exc}")
+        readings[pool] = r
+    return readings
+
+
+def cache_age(now=None):
+    now = time.time() if now is None else now
+    cache = store.read_json(readings_path())
+    if not isinstance(cache, dict) or not isinstance(cache.get("at"), (int, float)):
+        return None
+    return now - cache["at"]
