@@ -220,6 +220,9 @@ class ClaudeSnapshot(Isolated):
         windows = {w["name"]: w for w in sensors.read_claude(1800, now=now + 60)["windows"]}
         self.assertEqual(windows["5h"]["used"], 26)
         self.assertEqual(windows["7d"]["used"], 57)
+        # Memory older than max_age is not used.
+        windows = {w["name"] for w in sensors.read_claude(30, now=now + 60)["windows"]}
+        self.assertNotIn("5h", windows)
         # Once the remembered window has reset, it is no longer reported.
         windows = {w["name"] for w in sensors.read_claude(10 ** 6, now=now + 7200)["windows"]}
         self.assertNotIn("5h", windows)
@@ -405,6 +408,17 @@ class Routes(Isolated):
 
 
 class Costs(unittest.TestCase):
+    def test_odd_ledger_lines_are_skipped(self):
+        recs = [{"ok": True, "pool": [], "task": "review", "before": {"5h": 1}, "after": {"5h": 2}},
+                {"ok": True, "pool": 1, "task": "review", "before": {"5h": 1}, "after": {"5h": 2}},
+                {"ok": True, "pool": "codex", "task": None, "before": {"5h": 1}, "after": {"5h": 2}},
+                {"ok": True, "pool": "codex", "task": "review", "before": {"5h": 1}, "after": {"5h": 10 ** 400}},
+                {"ok": True, "pool": "codex", "task": "review", "before": {"5h": 1}, "after": {"5h": float("nan")}},
+                {"ok": True, "pool": "codex", "task": "review", "before": "x", "after": {"5h": 2}},
+                {"ok": True, "pool": "codex", "task": "plan", "before": {"5h": 1}, "after": {"5h": 1.4}}]
+        self.assertEqual(policy.run_costs(recs), {("codex", "plan"): 0.3999999999999999})
+        self.assertIn("codex plan <1%", policy.cost_line(policy.run_costs(recs)))
+
     def test_median_cost_per_kind_skips_failures_and_resets(self):
         recs = [
             {"ok": True, "pool": "codex", "task": "review", "before": {"5h": 10}, "after": {"5h": 16}},

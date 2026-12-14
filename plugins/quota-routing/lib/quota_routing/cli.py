@@ -75,7 +75,7 @@ def _ledger_tail(limit=400):
     for line in lines:
         try:
             out.append(json.loads(line))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     return out
 
@@ -90,7 +90,10 @@ def plan_text(cfg, readings, st, compact=False):
     )
     lines.append(f"Quota routing (orchestrator pool): {head}")
     lines.append(f"Other pools: {others}")
-    costs = policy.cost_line(policy.run_costs(_ledger_tail()))
+    try:
+        costs = policy.cost_line(policy.run_costs(_ledger_tail()))
+    except Exception:  # an optional line: a corrupt ledger never costs the note
+        costs = None
     if costs:
         lines.append(costs)
     lines.append("Route now:")

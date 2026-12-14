@@ -227,7 +227,10 @@ def _extra_protected(workdir):
                                          or work.name.casefold() in PROTECTED_FOLDED)
     unplaced_bad = prefix is None and any(p.casefold() in PROTECTED_FOLDED for p in work.parts)
     prefix = prefix or ()
-    if placed_bad or unplaced_bad or any(p.casefold() == ".git" for p in work.parts):
+    if unplaced_bad and not placed_bad:
+        raise SystemExit(f"delegate: git could not place --dir {work} in a repository, and its path holds a "
+                         "protected folder name; run it from the repository or fix git (`git -C <dir> status`)")
+    if placed_bad or any(p.casefold() == ".git" for p in work.parts):
         raise SystemExit(f"delegate: --dir {work} lies inside a protected folder; give the repository or a "
                          "code folder outside .git, .claude, .agents and the like")
     found = []

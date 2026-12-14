@@ -16,6 +16,7 @@ is floored, so one busy hour on Monday does not read as "will run out by Wednesd
 from __future__ import annotations
 
 import copy
+import math
 import time
 
 from . import store
@@ -262,14 +263,17 @@ def run_costs(records, keep=20):
     for rec in records:
         if not isinstance(rec, dict) or not rec.get("ok"):
             continue
+        pool, task = rec.get("pool"), rec.get("task")
+        if not isinstance(pool, str) or not isinstance(task, str):
+            continue
         before, after = rec.get("before") or {}, rec.get("after") or {}
         try:
             used = float(after["5h"]) - float(before["5h"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
             continue
-        if used < 0:  # the window reset during the run
+        if not math.isfinite(used) or used < 0:  # garbage, or the window reset during the run
             continue
-        by_kind.setdefault((rec.get("pool"), rec.get("task")), []).append(used)
+        by_kind.setdefault((pool, task), []).append(used)
     out = {}
     for kind, values in by_kind.items():
         values = sorted(values[-keep:])
@@ -281,6 +285,7 @@ def run_costs(records, keep=20):
 def cost_line(costs):
     if not costs:
         return None
-    parts = [f"{pool} {task} ~{value:.0f}%" for (pool, task), value in sorted(costs.items()) if pool and task]
+    parts = [f"{pool} {task} " + ("<1%" if value < 1 else f"~{value:.0f}%")
+             for (pool, task), value in sorted(costs.items())]
     return "Typical 5h-window cost of one run (ledger median): " + ", ".join(parts) if parts else None
 
