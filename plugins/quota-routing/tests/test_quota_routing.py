@@ -675,6 +675,181 @@ class Delegate(Isolated):
         self.assertIn(f"write_file({self.repo.resolve() / '.agents/skills/x/scripts/node_modules'})", denies)
         self.assertFalse(any("README.md" in d for d in denies))
 
+    def protect(self, *lines):
+        f = self.repo / ".agents" / "delegate-protect"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("# design rules\n" + "\n".join(lines) + "\n")
+
+    def test_project_protect_list_closes_files_inside_an_allowed_folder(self):
+        scripts = self.skill_repo()
+        (scripts / "render.mjs").write_text("rules\n")
+        self.protect(".agents/skills/x/scripts/render.mjs")
+        allow = delegate.Scope(delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"]),
+                               *delegate._extra_protected(self.repo))
+        before = delegate._tree_state(self.repo, allow)
+        (scripts / "render.mjs").write_text("changed\n")
+        (scripts / "a.mjs").write_text("export const a = 5;\n")
+        self.assertEqual(delegate._guard_violations(self.repo, before, allow), [".agents/skills/x/scripts/render.mjs"])
+        self.assertIn(f"write_file({self.repo / '.agents/skills/x/scripts/render.mjs'})",
+                      delegate._agy_denies(self.repo, allow))
+        self.assertIn("render.mjs", delegate._allow_text(self.repo, allow))
+
+    def test_project_protect_list_works_without_allow(self):
+        self.git_repo()
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "theme.css").write_text("a\n")
+        self.protect("src/theme.css")
+        allow = delegate.Scope((), *delegate._extra_protected(self.repo))
+        before = delegate._tree_state(self.repo, allow)
+        (self.repo / "src" / "theme.css").write_text("b\n")
+        self.assertEqual(delegate._guard_violations(self.repo, before, allow), ["src/theme.css"])
+
+    def test_project_protect_list_follows_links_inside_the_tree(self):
+        self.git_repo()
+        (self.repo / "real").mkdir()
+        (self.repo / "real" / "theme.css").write_text("a\n")
+        os.symlink("real", self.repo / "alias")
+        self.protect("alias/theme.css")
+        allow = delegate.Scope((), *delegate._extra_protected(self.repo))
+        before = delegate._tree_state(self.repo, allow)
+        (self.repo / "real" / "theme.css").write_text("b\n")
+        self.assertEqual(delegate._guard_violations(self.repo, before, allow), ["real/theme.css"])
+
+    def test_project_protect_list_rejects_a_link_out(self):
+        self.git_repo()
+        os.symlink(str(self.dir), self.repo / "out")
+        self.protect("out/x")
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 2, err)
+
+    def test_project_protect_list_is_read_at_the_repo_root_for_a_subfolder_dir(self):
+        self.git_repo()
+        (self.repo / "pkg" / "src").mkdir(parents=True)
+        (self.repo / "pkg" / "src" / "theme.css").write_text("a\n")
+        self.protect("pkg/src/theme.css", "pkg")
+        with self.assertRaises(SystemExit):  # --dir inside a listed folder
+            delegate._extra_protected(self.repo / "pkg" / "src")
+        self.protect("pkg/src/theme.css")
+        extra, _ = delegate._extra_protected(self.repo / "pkg" / "src")
+        self.assertEqual(extra, (("theme.css",),))
+        if (self.repo / "PKG").exists():  # case-insensitive file system: a --dir in another case
+            extra, _ = delegate._extra_protected(self.repo / "PKG" / "SRC")
+            self.assertEqual(extra, (("theme.css",),))
+
+    def test_dir_inside_a_protected_folder_is_refused(self):
+        self.git_repo()
+        (self.repo / ".claude").mkdir()
+        plain = self.dir / "plain" / ".claude"
+        plain.mkdir(parents=True)
+        for d in (self.repo / ".claude", self.repo / ".git", self.repo / ".git" / "hooks", plain):
+            with self.subTest(d=d):
+                d.mkdir(exist_ok=True)
+                code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(d))
+                self.assertEqual(code, 2, err)
+
+    def test_repo_root_ignores_git_environment(self):
+        self.git_repo()
+        (self.repo / "src").mkdir()
+        other = self.dir / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+            repo, prefix = delegate._repo_root(self.repo / "src")
+        self.assertEqual(repo, self.repo.resolve())
+        self.assertEqual(prefix, ("src",))
+
+    def test_project_protect_list_handles_bom_links_and_bad_entries(self):
+        self.git_repo()
+        (self.repo / "src").mkdir()
+        f = self.repo / ".agents" / "delegate-protect"
+        f.parent.mkdir()
+        f.write_bytes("\ufeffsrc/theme.css\n".encode("utf-8"))
+        self.assertEqual(delegate._extra_protected(self.repo)[0], (("src", "theme.css"),))
+        for bad in (".", "src/..", "/etc/hosts", "src\\theme.css", "..\\out"):
+            with self.subTest(bad=bad):
+                f.write_text(bad + "\n")
+                with self.assertRaises(SystemExit):
+                    delegate._extra_protected(self.repo)
+        f.write_bytes(b"src/caf\xe9.css\n")  # Latin-1, not UTF-8
+        with self.assertRaises(SystemExit):
+            delegate._extra_protected(self.repo)
+        f.unlink()
+        (self.repo / "cfg.txt").write_text("src\n")
+        os.symlink("../cfg.txt", f)
+        with self.assertRaises(SystemExit):
+            delegate._extra_protected(self.repo)
+
+    def test_project_protect_list_follows_a_link_before_dotdot(self):
+        self.git_repo()
+        (self.repo / "deep" / "sub").mkdir(parents=True)
+        (self.repo / "deep" / "rules.json").write_text("{}\n")
+        (self.repo / "a").mkdir()
+        os.symlink("../deep/sub", self.repo / "a" / "link")
+        self.protect("a/link/../rules.json")
+        self.assertIn(("deep", "rules.json"), delegate._extra_protected(self.repo)[0])
+
+    def test_listed_path_outside_dir_is_watched_at_its_real_place(self):
+        self.git_repo()
+        (self.repo / "rules").mkdir()
+        (self.repo / "rules" / "render.mjs").write_text("a\n")
+        (self.repo / "pkg").mkdir()
+        os.symlink("../rules", self.repo / "pkg" / "link")
+        self.protect("rules/render.mjs")
+        work = (self.repo / "pkg").resolve()
+        allow = delegate.Scope((), *delegate._extra_protected(work))
+        self.assertEqual(allow.extra, ())
+        before = delegate._tree_state(work, allow)
+        (self.repo / "pkg" / "link" / "render.mjs").write_text("b\n")
+        bad = delegate._guard_violations(work, before, allow)
+        self.assertEqual(len(bad), 1)
+        self.assertIn("render.mjs (listed in delegate-protect, outside --dir)", bad[0])
+
+    def test_agy_denies_writes_through_risky_links_only(self):
+        self.git_repo()
+        (self.repo / "real").mkdir()
+        os.symlink("real", self.repo / "inner")
+        os.symlink(str(self.dir), self.repo / "alias")
+        os.symlink(".git", self.repo / "gitlink")
+        code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+        call = self.calls("--output-format")[0]
+        deny = json.loads(call[call.index("--settings") + 1])["permissions"]["deny"]
+        self.assertIn(f"write_file({self.repo.resolve() / 'alias'})", deny)
+        self.assertIn(f"write_file({self.repo.resolve() / 'gitlink'})", deny)
+        self.assertNotIn(f"write_file({self.repo.resolve() / 'inner'})", deny)
+
+    def test_scoped_npm_folders_are_not_outside_entries(self):
+        self.git_repo()
+        (self.repo / "@scope" / "pkg").mkdir(parents=True)
+        (self.repo / "@scope" / "pkg" / "a.js").write_text("a\n")
+        before = delegate._tree_state(self.repo)
+        os.symlink("a.js", self.repo / "@scope" / "pkg" / "link.js")
+        self.assertEqual(delegate._guard_violations(self.repo, before), [])
+
+    def test_guard_flags_a_new_link_to_a_listed_path(self):
+        self.git_repo()
+        (self.repo / "rules").mkdir()
+        (self.repo / "rules" / "render.mjs").write_text("a\n")
+        self.protect("rules/render.mjs")
+        allow = delegate.Scope((), *delegate._extra_protected(self.repo))
+        before = delegate._tree_state(self.repo, allow)
+        os.symlink("rules/render.mjs", self.repo / "alias.mjs")
+        self.assertEqual(delegate._guard_violations(self.repo, before, allow),
+                         ["alias.mjs (symlink to a protected path)"])
+
+    def test_project_protect_list_rejects_paths_outside(self):
+        self.git_repo()
+        self.protect("../elsewhere")
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 2, err)
+        self.assertIn("delegate-protect:2", err)
+
+    def test_version_comes_from_the_manifest(self):
+        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            delegate.main(["--version"])
+        self.assertEqual(out.getvalue().strip(), "delegate " + manifest["version"])
+
     def test_allow_watches_the_folder_itself(self):
         scripts = self.skill_repo()
         allow = delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"])

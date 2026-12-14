@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from . import policy, sensors, store
+from . import plugin_version, policy, sensors, store
 
 
 def _fmt_reset(resets, now):
@@ -165,6 +165,7 @@ def cmd_hook(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="agent-quota", description=__doc__.split("\n\n")[0])
+    p.add_argument("--version", action="version", version="%(prog)s " + plugin_version())
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("status")
     s.add_argument("--refresh", action="store_true")

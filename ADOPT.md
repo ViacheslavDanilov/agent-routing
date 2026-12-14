@@ -31,6 +31,11 @@ Find and note:
   `delegate` replaces them; list them in step 7 so the owner can decide to remove them.
 - Git conventions: branch rules, commit format, pull request format, and which step merges (after
   the review passes and CI is green). Do not assume the orchestrator merges.
+- Who else works here. If another person's sessions run in this repository (a collaborator with
+  their own agent), anything you put in the project's settings or shared agent docs changes
+  their sessions too. Note it: step 6 has a branch for it.
+- How much of the work is taste. In a studio or content repository most work is taste and the
+  session does it; routing then covers only the code around it (scripts, data checks, tests).
 
 ## 2. Check the environment
 
@@ -70,7 +75,9 @@ exist.
 Draft in your head or in the scratchpad, not in the project:
 
 - `.claude/settings.json` from `templates/settings.json`. If the file exists, add only the
-  `model` and `effortLevel` keys and keep everything else.
+  `model` and `effortLevel` keys and keep everything else. **Shared repository:** skip this file
+  when it would change the model or effort of a collaborator's sessions; pin models only in the
+  agents, and scope the routing section to the work it covers.
 - `.claude/agents/planner.md`, `crafter.md`, `reviewer.md`, `runner.md` from `templates/agents/`.
   Fill every `<placeholder>`: project name, conventions file, review skill, commands, high-risk
   paths. Drop an agent when its row is dropped. Prefix the names with the project if the owner
@@ -92,10 +99,11 @@ Draft in your head or in the scratchpad, not in the project:
   - Final step: delete `BRIEF.md` and `STATUS.md` when the task ends (pull request merged or
     closed, or no pull request), so the next session never picks up a finished task.
   - Task cleanup: when the task ends, remove what it generated and git does not track on purpose:
-    worktrees and local branches the task created, dev servers it started, scratch files. Copy
-    the "Task cleanup" section of `ROUTING.md` into the project's docs, and add a short "Also
-    clean here" list of the real paths this project generates (build output, caches, a local
-    database, generated assets). List only paths that exist. Do not invent any.
+    worktrees and local branches the task created, dev servers it started, scratch files. If the
+    project already has a cleanup section, link to it and leave it as it is. Otherwise copy the
+    "Task cleanup" section of `ROUTING.md` into the project's docs, and add a short "Also clean
+    here" list of the real paths this project generates (build output, caches, a local database,
+    generated assets). List only paths that exist. Do not invent any.
   - One session, one task, one working copy. If `BRIEF.md` for another unfinished task is
     present, finish or close that task first.
   - Task sessions start on Sonnet at `high`. Process or architecture talks start on Opus and stay
@@ -103,10 +111,17 @@ Draft in your head or in the scratchpad, not in the project:
   - Quota-aware routing: the table's model column is the default. The `quota-routing` plugin's
     note says when to move it; its skill has the rules. Name which rows may go to Codex or
     Gemini in this project (code with no taste in it, with a check) and which never do (taste
-    work, anything on a high-risk path without a Claude review).
+    work, anything on a high-risk path without a Claude review). Code kept inside a skill
+    (`.agents/skills/<name>/scripts/`) needs `delegate ... --allow <that folder>`. Files whose
+    content is a rule rather than code (a renderer that encodes a design system, a validator of
+    someone's style rules) go in `.agents/delegate-protect`, one path per line, committed: a
+    delegated run that changes one fails. It needs plugin 0.3.0 or later (`delegate --version`).
 - Skills in `.agents/skills/`, with `.claude/skills` a symlink to them, as "Where skills
   live" in `ROUTING.md` says. Move existing skills with `git mv` so their history stays.
-- `.gitignore` entries: `BRIEF.md` and `STATUS.md`. Do not duplicate existing lines.
+- `.gitignore` entries: `/BRIEF.md` and `/STATUS.md`, anchored to the root. An unanchored
+  `BRIEF.md` matches at any depth, and on a case-insensitive file system it also matches every
+  `brief.md`.
+  Do not duplicate existing lines.
 
 ## 7. Ask the owner, then wait
 
@@ -129,7 +144,8 @@ After confirmation:
 3. Check that agent frontmatter is valid: `name`, `description`, `model`, `effort`, and
    `disallowedTools` where the template has it.
 4. Check that the routing section has a "Task cleanup" part and an "Also clean here" list with
-   paths that exist in the project.
+   paths that exist in the project, or, when the project already had a cleanup section, a link
+   to it that resolves.
 5. Check there is no em dash in what you wrote: `grep -rnP "\x{2014}" .claude <agent docs file>`.
 6. Check `git status` shows `BRIEF.md` and `STATUS.md` ignored, and nothing outside the planned
    list changed.
