@@ -65,6 +65,21 @@ def cmd_status(args):
     return 0
 
 
+def _ledger_tail(limit=400):
+    path = store.state_dir() / "ledger.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except (ValueError, RecursionError):
+            continue
+    return out
+
+
 def plan_text(cfg, readings, st, compact=False):
     r = policy.route(st, cfg)
     orch = cfg["orchestrator"]
@@ -75,6 +90,12 @@ def plan_text(cfg, readings, st, compact=False):
     )
     lines.append(f"Quota routing (orchestrator pool): {head}")
     lines.append(f"Other pools: {others}")
+    try:
+        costs = policy.cost_line(policy.run_costs(_ledger_tail()))
+    except Exception:  # an optional line: a corrupt ledger never costs the note
+        costs = None
+    if costs:
+        lines.append(costs)
     lines.append("Route now:")
     for kind in ("implement", "taste", "plan", "review", "bug_hunt", "second_opinion", "run"):
         lines.append(f"- {kind}: {r[kind]}")
