@@ -114,12 +114,13 @@ Draft in your head or in the scratchpad, not in the project:
     work, anything on a high-risk path without a Claude review). Code kept inside a skill
     (`.agents/skills/<name>/scripts/`) needs `delegate ... --allow <that folder>`. Files whose
     content is a rule rather than code (a renderer that encodes a design system, a validator of
-    someone's style rules) go in `.agents/delegate-protect`, one path per line, so no worker
-    changes them.
+    someone's style rules) go in `.agents/delegate-protect`, one path per line, committed: a
+    delegated run that changes one fails. It needs plugin 0.3.0 or later (`delegate --version`).
 - Skills in `.agents/skills/`, with `.claude/skills` a symlink to them, as "Where skills
   live" in `ROUTING.md` says. Move existing skills with `git mv` so their history stays.
 - `.gitignore` entries: `/BRIEF.md` and `/STATUS.md`, anchored to the root. An unanchored
-  `BRIEF.md` also ignores every `brief.md` deeper in the tree on a case-insensitive file system.
+  `BRIEF.md` matches at any depth, and on a case-insensitive file system it also matches every
+  `brief.md`.
   Do not duplicate existing lines.
 
 ## 7. Ask the owner, then wait
@@ -143,7 +144,8 @@ After confirmation:
 3. Check that agent frontmatter is valid: `name`, `description`, `model`, `effort`, and
    `disallowedTools` where the template has it.
 4. Check that the routing section has a "Task cleanup" part and an "Also clean here" list with
-   paths that exist in the project.
+   paths that exist in the project, or, when the project already had a cleanup section, a link
+   to it that resolves.
 5. Check there is no em dash in what you wrote: `grep -rnP "\x{2014}" .claude <agent docs file>`.
 6. Check `git status` shows `BRIEF.md` and `STATUS.md` ignored, and nothing outside the planned
    list changed.

@@ -87,10 +87,12 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
   run changed. A protected name at any depth (any case), a path the project protects, or a
   symlink out of the tree fails the run with exit 3 and a list of paths to discard first. The
   worker has already spent quota by then, so name in the brief only what it may change.
-- A project protects more paths in `.agents/delegate-protect` (or `.claude/delegate-protect`):
-  one path per line, relative to the repository root, `#` for comments. Use it for files that
-  encode a rule rather than code, such as a renderer that holds a design system. Workers are
-  told about them, Antigravity is denied them, and the check after the run fails on any change.
+- A project protects more paths in `.agents/delegate-protect` (or `.claude/delegate-protect`),
+  committed at the repository root: one path per line, relative to that root, whole-line `#`
+  comments. Use it for files that encode a rule rather than code, such as a renderer that holds a
+  design system. It applies to any `--dir`. Workers are told, Antigravity is denied them, and a
+  run that changes one fails (exit 3) after the check; Codex is not stopped earlier. A bad line
+  is exit 2 with `file:line`. Version 0.3.0 or later reads it: check `delegate --version`.
 - Code that lives in a skill (such as `.agents/skills/<name>/scripts/`) is protected too. When
   the brief is about such code, pass that folder with `--allow .agents/skills/<name>/scripts`
   (`src`, `lib`, `bin` and `tests` also work; repeat for more). Only a skill's code folder

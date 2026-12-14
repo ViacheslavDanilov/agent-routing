@@ -187,21 +187,66 @@ class Scope(tuple):
 PROTECT_FILES = (".agents/delegate-protect", ".claude/delegate-protect")
 
 
+def _fold(part):
+    return unicodedata.normalize("NFC", part).casefold()
+
+
+def _repo_root(workdir):
+    try:
+        out = subprocess.run(["git", "-C", str(workdir), "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return Path(workdir).resolve()
+    top = out.stdout.strip()
+    return Path(top).resolve() if out.returncode == 0 and top else Path(workdir).resolve()
+
+
 def _extra_protected(workdir):
-    root = Path(workdir)
-    out = []
+    """The paths the project protects, read from PROTECT_FILES at the repository root and mapped
+    onto --dir. Each is kept as written and, when a link on the way points elsewhere inside the
+    repository, as resolved too, so an edit at the real location is caught. A list that is a link
+    or not a file, or an entry that is empty, `.`, or leads outside the repository, is a usage
+    error. An entry outside --dir is dropped: the worker cannot write there."""
+    work = Path(workdir).resolve()
+    repo = _repo_root(work)
+    found = []
     for name in PROTECT_FILES:
-        f = root / name
-        if not f.is_file():
+        f = repo / name
+        if not (f.exists() or f.is_symlink()):
             continue
-        for n, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if f.is_symlink() or not f.is_file():
+            raise SystemExit(f"delegate: {name} must be a plain file in the repository, not a link or a folder")
+        try:
+            text = f.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SystemExit(f"delegate: cannot read {name} as UTF-8: {exc}") from None
+        for n, line in enumerate(text.splitlines(), 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             path = Path(os.path.normpath(line))
-            if path.is_absolute() or path.parts[:1] == ("..",):
-                raise SystemExit(f"delegate: {name}:{n}: {line!r} must be a path inside the repository")
-            out.append(path.parts)
+            if "\\" in line or path.is_absolute() or path.parts[:1] == ("..",) or not path.parts \
+                    or path.parts == (".",):
+                raise SystemExit(f"delegate: {name}:{n}: {line!r} must name a path inside the repository, "
+                                 "with / between folders")
+            try:
+                # Resolved from the line as written: `a/link/../x` follows the link before the `..`.
+                real = (repo / line).resolve().relative_to(repo)
+            except (ValueError, RuntimeError):
+                raise SystemExit(f"delegate: {name}:{n}: {line!r} leads outside the repository") from None
+            if not (repo / path).exists():
+                _say(f"note: {name}:{n}: {line!r} matches nothing yet; it is still protected")
+            found += [path] if real == path else [path, real]
+    out = []
+    for path in found:
+        full = repo / path
+        if work == full or full in work.parents:
+            out.append(())  # --dir lies inside a protected path: every change fails the run
+            continue
+        try:
+            out.append(full.relative_to(work).parts)
+        except ValueError:
+            continue
     return tuple(out)
 
 
@@ -209,9 +254,9 @@ def _protected(rel_parts, allow=()):
     """A protected name at any depth, compared without case, or a path the project protects.
     Inside an --allow folder (matched by its exact on-disk names) only a nested protected name or
     a Markdown file stays protected: Markdown in a skill is instructions."""
-    folded = tuple(p.casefold() for p in rel_parts)
+    folded = tuple(_fold(p) for p in rel_parts)
     for e in getattr(allow, "extra", ()):
-        if folded[:len(e)] == tuple(p.casefold() for p in e):
+        if folded[:len(e)] == tuple(_fold(p) for p in e):
             return True
     for prefix in allow:
         if _under(rel_parts, prefix):
@@ -360,7 +405,7 @@ def _guard_violations(workdir, before, allow=()):
             except ValueError:
                 bad.append(f"{rel} (symlink out of the tree)")
                 continue
-            if _protected(target_rel.parts):
+            if _protected(target_rel.parts, Scope((), getattr(allow, "extra", ()))):
                 bad.append(f"{rel} (symlink to a protected path)")
                 continue
             continue  # a new link to ordinary code inside the tree is ordinary work
@@ -463,7 +508,7 @@ def _allow_text(workdir, allow):
         text += f"- The brief is about code in {names}: you may edit files there, but no Markdown file.\n"
     extra = getattr(allow, "extra", ())
     if extra:
-        text += "- The project forbids any edit to: " + ", ".join("/".join(e) for e in extra) + ".\n"
+        text += "- The project forbids any edit to: " + ", ".join("/".join(e) or "." for e in extra) + ".\n"
     return text
 
 
@@ -489,7 +534,8 @@ def codex(args, cfg):
     pool = "codex"
     workdir = Path(args.dir).resolve()
     # A bad value is exit 2 on any worker, so it is checked before the quota gate.
-    allow = Scope(_allowed_prefixes(workdir, getattr(args, "allow", None)), _extra_protected(workdir))
+    allow = Scope(_allowed_prefixes(workdir, getattr(args, "allow", None)),
+                  _extra_protected(workdir) if args.task == "implement" else ())
     before = _gate(pool, cfg, "codex")
     model = _codex_model(cfg, args.model)
     effort = args.effort or cfg["models"]["codex_effort"]
