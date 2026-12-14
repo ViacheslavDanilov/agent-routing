@@ -739,8 +739,13 @@ class Delegate(Isolated):
     def test_dir_inside_a_protected_folder_is_refused(self):
         self.git_repo()
         (self.repo / ".claude").mkdir()
-        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo / ".claude"))
-        self.assertEqual(code, 2, err)
+        plain = self.dir / "plain" / ".claude"
+        plain.mkdir(parents=True)
+        for d in (self.repo / ".claude", self.repo / ".git", self.repo / ".git" / "hooks", plain):
+            with self.subTest(d=d):
+                d.mkdir(exist_ok=True)
+                code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(d))
+                self.assertEqual(code, 2, err)
 
     def test_repo_root_ignores_git_environment(self):
         self.git_repo()
@@ -798,15 +803,27 @@ class Delegate(Isolated):
         self.assertEqual(len(bad), 1)
         self.assertIn("render.mjs (listed in delegate-protect, outside --dir)", bad[0])
 
-    def test_agy_denies_writes_through_existing_links(self):
+    def test_agy_denies_writes_through_risky_links_only(self):
         self.git_repo()
         (self.repo / "real").mkdir()
-        os.symlink("real", self.repo / "alias")
+        os.symlink("real", self.repo / "inner")
+        os.symlink(str(self.dir), self.repo / "alias")
+        os.symlink(".git", self.repo / "gitlink")
         code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 0, err)
         call = self.calls("--output-format")[0]
         deny = json.loads(call[call.index("--settings") + 1])["permissions"]["deny"]
         self.assertIn(f"write_file({self.repo.resolve() / 'alias'})", deny)
+        self.assertIn(f"write_file({self.repo.resolve() / 'gitlink'})", deny)
+        self.assertNotIn(f"write_file({self.repo.resolve() / 'inner'})", deny)
+
+    def test_scoped_npm_folders_are_not_outside_entries(self):
+        self.git_repo()
+        (self.repo / "@scope" / "pkg").mkdir(parents=True)
+        (self.repo / "@scope" / "pkg" / "a.js").write_text("a\n")
+        before = delegate._tree_state(self.repo)
+        os.symlink("a.js", self.repo / "@scope" / "pkg" / "link.js")
+        self.assertEqual(delegate._guard_violations(self.repo, before), [])
 
     def test_guard_flags_a_new_link_to_a_listed_path(self):
         self.git_repo()

@@ -142,6 +142,7 @@ CODE_DIRS = {"scripts", "src", "lib", "bin", "tests", "test"}
 WELL_KNOWN = ("settings.json", "settings.local.json", "hooks", "agents", "commands", "rules",
               "output-styles", "AGENTS.md", "CLAUDE.md", ".mcp.json", "delegate-protect")
 AGY_SETTINGS_MAX = 100_000  # Linux caps one argument at 128 KiB
+OUTSIDE_KEY = "\0outside:"  # no relative path holds a NUL, so these keys never meet a real one
 
 
 # Inside any .git folder everything is watched except bulk data that cannot change what git
@@ -219,7 +220,9 @@ def _extra_protected(workdir):
     error. An entry outside --dir comes back as an absolute path in outside."""
     work = Path(workdir).resolve()
     repo, prefix = _repo_root(work)
-    if any(p.casefold() in PROTECTED_FOLDED for p in prefix):
+    # git gives no prefix inside .git or outside a repository, so the folder's own name counts too.
+    if any(p.casefold() in PROTECTED_FOLDED for p in prefix) or work.name.casefold() in PROTECTED_FOLDED \
+            or any(p.casefold() == ".git" for p in work.parts):
         raise SystemExit(f"delegate: --dir {work} lies inside a protected folder; give the repository or a "
                          "code folder outside .git, .claude, .agents and the like")
     found = []
@@ -397,10 +400,28 @@ def _tree_state(workdir, allow=()):
             [Path(d) / n for d, ds, fs in os.walk(far, followlinks=False, onerror=errors.append) for n in ds + fs]
         for t in targets:
             if t.exists() or t.is_symlink():
-                state["@" + str(t)] = _fingerprint(t)
+                state[OUTSIDE_KEY + str(t)] = _fingerprint(t)
     if errors:
         raise OSError(f"cannot walk {root}: {errors[0]}")
     return state
+
+
+def _risky_links(workdir, state, allow=()):
+    """Existing links a write could pass through to land where the walk after the run does not
+    look: a target outside --dir, a protected or listed target, or a loop."""
+    root = Path(workdir).resolve()
+    out = []
+    for rel, fp in state.items():
+        if rel.startswith(OUTSIDE_KEY) or not fp.startswith("link:"):
+            continue
+        try:
+            target = (root / rel).resolve().relative_to(root)
+        except (ValueError, RuntimeError, OSError):
+            out.append(rel)
+            continue
+        if _protected(target.parts, Scope((), getattr(allow, "extra", ()))):
+            out.append(rel)
+    return out
 
 
 def _guard_violations(workdir, before, allow=()):
@@ -415,8 +436,8 @@ def _guard_violations(workdir, before, allow=()):
             continue
         fp = after.get(rel)
         parts = Path(rel).parts
-        if rel.startswith("@"):
-            bad.append(f"{rel[1:]} (listed in delegate-protect, outside --dir)")
+        if rel.startswith(OUTSIDE_KEY):
+            bad.append(f"{rel[len(OUTSIDE_KEY):]} (listed in delegate-protect, outside --dir)")
             continue
         if fp and fp.startswith("link:") and not _protected(parts, allow):
             if any(_under(parts, a) for a in allow):
@@ -668,13 +689,12 @@ def agy(args, cfg):
                 + _agy_denies(workdir, allow)
                 # A write through an existing link lands wherever it points, which the walk
                 # after the run does not follow, so every existing link is denied too.
-                + [f"write_file({workdir / rel})" for rel, fp in tree_before.items()
-                   if fp.startswith("link:") and not rel.startswith("@")],
+                + [f"write_file({workdir / rel})" for rel in _risky_links(workdir, tree_before, allow)],
             },
         }
         if len(json.dumps(settings)) > AGY_SETTINGS_MAX:
-            raise Unavailable("the allowed folder holds too many Markdown files or links to deny one by one "
-                              "for Antigravity; use Codex or narrow --allow")
+            raise Unavailable("too many paths to deny one by one for Antigravity (Markdown in the allowed "
+                              "folder, or links that lead out of --dir); use Codex or narrow --allow")
         prompt = (
             f"Read the brief at {brief} and implement it in {workdir} by editing files.\n{LIMITS_TEXT}\n"
             + _allow_text(workdir, allow) +
