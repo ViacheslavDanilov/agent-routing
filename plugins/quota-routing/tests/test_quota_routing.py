@@ -539,6 +539,7 @@ class Delegate(Isolated):
         self.trace = self.dir / "trace.jsonl"
         os.environ["AGENT_QUOTA_FAKE_CODEX_TRACE"] = str(self.trace)
         os.environ["AGENT_QUOTA_FAKE_AGY_TRACE"] = str(self.trace)
+        os.environ["AGENT_QUOTA_FAKE_TOUCH"] = "fake_change.txt"
 
     def run_delegate(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -628,6 +629,51 @@ class Delegate(Isolated):
 
     def git_repo(self):
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+
+    def test_an_implement_run_that_changes_nothing_exits_3_unparked(self):
+        self.git_repo()
+        (self.repo / "dirty.txt").write_text("the owner's own work\n")
+        os.environ.pop("AGENT_QUOTA_FAKE_TOUCH")
+        for worker in ("codex", "agy"):
+            code, out, err = self.run_delegate(worker, "implement", str(self.brief), "--dir", str(self.repo))
+            self.assertEqual(code, 3, worker)
+            self.assertEqual(out, "")
+            self.assertIn("changed no file", err)
+            self.assertNotIn("dirty.txt", err)  # the owner's own change is not blamed on the run
+        self.assertEqual(store.active_marks(), {})
+        os.environ["AGENT_QUOTA_FAKE_TOUCH"] = "fake_change.txt"
+        code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+
+    def test_agy_review_inlines_the_diff_against_base(self):
+        self.git_repo()
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        (self.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-qm", "base"], check=True)
+        subprocess.run(git + ["branch", "base"], check=True)
+        (self.repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+        prompt = self.dir / "prompt.txt"
+        os.environ["AGENT_QUOTA_FAKE_AGY_PROMPT"] = str(prompt)
+        code, _, err = self.run_delegate("agy", "review", "--base", "base", "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+        self.assertIn("-    return a + b", prompt.read_text())
+        self.assertIn("+    return a - b", prompt.read_text())
+        # --dir scopes the diff to that folder.
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub" / "x.txt").write_text("x\n")
+        subprocess.run(git + ["add", "sub"], check=True)
+        code, _, err = self.run_delegate("agy", "review", "--base", "base", "--dir", str(self.repo / "sub"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("x.txt", prompt.read_text())
+        self.assertNotIn("calc.py", prompt.read_text())
+        # Bad input is exit 2 and starts nothing.
+        self.assertEqual(self.run_delegate("agy", "review", "--base=--output=x", "--dir", str(self.repo))[0], 2)
+        self.assertEqual(self.run_delegate("agy", "review", str(self.brief), "--base=", "--dir", str(self.repo))[0], 2)
+        self.trace.unlink(missing_ok=True)
+        self.assertEqual(self.run_delegate("agy", "review", "--base", "nope", "--dir", str(self.repo))[0], 2)
+        self.assertEqual(self.run_delegate("agy", "review")[0], 2)
+        self.assertEqual(self.calls("--output-format"), [])
 
     def test_guard_catches_a_protected_folder_in_another_case(self):
         self.git_repo()

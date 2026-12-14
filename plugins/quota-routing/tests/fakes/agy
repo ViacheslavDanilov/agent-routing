@@ -6,6 +6,7 @@ AGENT_QUOTA_FAKE_AGY_USAGE   "ok" | "fail"
 AGENT_QUOTA_FAKE_AGY_RUN     "ok" | "denied" | "empty" | "quota" | "hard_deny"
 AGENT_QUOTA_FAKE_AGY_PROMPT  file to write the prompt (read from stdin) to
 AGENT_QUOTA_FAKE_AGY_TRACE   file to append each argv to
+AGENT_QUOTA_FAKE_TOUCH       file an implement run writes in the working tree
 """
 import json
 import os
@@ -48,6 +49,10 @@ if "--output-format" in args:
     if dump:
         with open(dump, "w") as fh:
             fh.write(prompt)
+    touch = os.environ.get("AGENT_QUOTA_FAKE_TOUCH")
+    if touch and "accept-edits" in args:  # an implement run that edits a file
+        with open(touch, "w") as fh:
+            fh.write(f"{time.time()}\n")
     base = {"status": "SUCCESS", "usage": {"total_tokens": 1234}, "denied_actions": None}
     if mode == "ok":
         base["response"] = f"Done. Prompt had {len(prompt)} chars."
