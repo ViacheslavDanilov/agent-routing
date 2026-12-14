@@ -258,7 +258,7 @@ def summary_line(pool, state, reasons, reading):
 
 def run_costs(records, keep=20):
     """{(pool, task): median 5h-window points one run used}, from the last `keep` successful runs
-    of each kind in the ledger that ran alone on their pool."""
+    of each kind in the ledger that ran alone among delegate runs on their pool."""
     # A run that overlapped another run on the same pool shares the window's movement with it,
     # so its before/after is not one run's cost: such runs are left out.
     spans = {}

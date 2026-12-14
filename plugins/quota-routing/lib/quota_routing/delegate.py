@@ -227,18 +227,20 @@ def _extra_protected(workdir):
     # A repository whose own root sits inside a protected folder (~/.claude kept in git, a clone
     # under .agents/) counts as inside it, unless it is a linked worktree such as Claude Code's
     # .claude/worktrees/<name> or Codex's ~/.codex/worktrees/.
-    placed_bad = prefix is not None and (any(p.casefold() in PROTECTED_FOLDED for p in prefix)
-                                         or work.name.casefold() in PROTECTED_FOLDED
-                                         or (not linked and any(p.casefold() in PROTECTED_FOLDED
-                                                                for p in repo.parts)))
-    unplaced_bad = prefix is None and any(p.casefold() in PROTECTED_FOLDED for p in work.parts)
-    prefix = prefix or ()
-    if unplaced_bad and not placed_bad:
-        raise SystemExit(f"delegate: git could not place --dir {work} in a repository, and its path holds a "
-                         "protected folder name; run it from the repository or fix git (`git -C <dir> status`)")
-    if placed_bad or any(p.casefold() == ".git" for p in work.parts):
+    folded = lambda parts: any(p.casefold() in PROTECTED_FOLDED for p in parts)  # noqa: E731
+    if any(p.casefold() == ".git" for p in work.parts):
+        raise SystemExit(f"delegate: --dir {work} lies inside .git; give the working tree")
+    if prefix is None:
+        if folded(work.parts):
+            raise SystemExit(f"delegate: git could not place --dir {work} in a repository, and its path holds a "
+                             "protected folder name; run it from the repository or fix git (`git -C <dir> status`)")
+    elif folded(prefix) or work.name.casefold() in PROTECTED_FOLDED:
         raise SystemExit(f"delegate: --dir {work} lies inside a protected folder; give the repository or a "
-                         "code folder outside .git, .claude, .agents and the like")
+                         "code folder outside .claude, .agents and the like")
+    elif not linked and folded(repo.parts):
+        raise SystemExit(f"delegate: the repository at {repo} sits inside a protected folder; use a linked "
+                         "worktree (git worktree add) or a clone outside it")
+    prefix = prefix or ()
     found = []
     for name in PROTECT_FILES:
         f = repo / name

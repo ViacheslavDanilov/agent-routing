@@ -208,6 +208,13 @@ class ClaudeSnapshot(Isolated):
 # --- states ------------------------------------------------------------------------------------
 
 
+    def test_an_unwritable_state_dir_still_gives_a_reading(self):
+        now = time.time()
+        full = {"rate_limits": {"five_hour": {"used_percentage": 26, "resets_at": now + 3600}}}
+        sensors.record_claude(json.dumps(full), now=now)
+        with mock.patch.object(store, "write_json", side_effect=OSError("read-only")):
+            self.assertEqual(sensors.read_claude(1800, now=now)["status"], "ok")
+
     def test_a_partial_snapshot_keeps_the_window_seen_earlier(self):
         now = time.time()
         full = {"rate_limits": {"five_hour": {"used_percentage": 26, "resets_at": now + 3600},
@@ -220,6 +227,14 @@ class ClaudeSnapshot(Isolated):
         windows = {w["name"]: w for w in sensors.read_claude(1800, now=now + 60)["windows"]}
         self.assertEqual(windows["5h"]["used"], 26)
         self.assertEqual(windows["7d"]["used"], 57)
+        # A fresh window with no reset replaces its memory, so an older value never comes back.
+        nulled = {"rate_limits": {"five_hour": {"used_percentage": 70, "resets_at": None},
+                                  "seven_day": {"used_percentage": 57, "resets_at": now + 86400}}}
+        sensors.record_claude(json.dumps(nulled), now=now + 90)
+        sensors.read_claude(1800, now=now + 90)
+        sensors.record_claude(json.dumps(partial), now=now + 100)
+        windows = {w["name"]: w for w in sensors.read_claude(1800, now=now + 100)["windows"]}
+        self.assertNotIn("5h", windows)
         # Memory older than max_age is not used.
         windows = {w["name"] for w in sensors.read_claude(30, now=now + 60)["windows"]}
         self.assertNotIn("5h", windows)

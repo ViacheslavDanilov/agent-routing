@@ -137,11 +137,16 @@ def _claude_windows(limits, observed, max_age_s, now):
                 resets = w.get("resets_at")
                 entry = {"used": float(w["used_percentage"]),
                          "resets_at": float(resets) if resets is not None else None, "at": observed}
-                if memory.get(name) != entry:
+                prev = memory.get(name) if isinstance(memory.get(name), dict) else {}
+                # A reader holding an older snapshot never overwrites a newer entry.
+                if memory.get(name) != entry and observed >= float(prev.get("at") or 0):
                     memory[name], changed = entry, True
             if changed:
-                store.write_json(memory_path, memory)
-    except OSError:
+                try:
+                    store.write_json(memory_path, memory)
+                except OSError:
+                    pass  # the memory is optional; what was read still fills the gaps
+    except (OSError, TypeError, ValueError):
         remembered = {}
     for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
         w = limits.get(key)
