@@ -219,6 +219,87 @@ class ClaudeSnapshot(Isolated):
         next_reset = reset + 7 * DAY
         self.assertEqual(self.read_weekly_snapshot(5, next_reset, reset + 10), (5, next_reset))
 
+    def test_expired_memory_accepts_a_nearby_later_reset(self):
+        memory_path = store.state_dir() / "claude-windows.json"
+        store.write_json(memory_path, {"5h": {"used": 80, "resets_at": 10000, "at": 9900}})
+        entry = {"used_percentage": 50, "resets_at": 10200}
+        sensors.record_claude(json.dumps({"rate_limits": {"five_hour": entry}}), now=10010)
+
+        window, = sensors.read_claude(1800, now=10010)["windows"]
+        self.assertEqual((window["used"], window["resets_at"]), (50, 10200))
+        self.assertEqual(store.read_json(memory_path), {"5h": {"used": 50, "resets_at": 10200, "at": 10010}})
+
+    def test_lower_usage_without_a_reset_keeps_the_live_window(self):
+        now = 10000
+        reset = now + 3 * DAY
+        self.read_weekly_snapshot(61, reset, now)
+        memory_path = store.state_dir() / "claude-windows.json"
+        remembered = store.read_json(memory_path)
+
+        for reset_field in ({}, {"resets_at": None}):
+            with self.subTest(reset_field=reset_field):
+                entry = {"used_percentage": 50, **reset_field}
+                sensors.record_claude(json.dumps({"rate_limits": {"seven_day": entry}}), now=now + 60)
+
+                window, = sensors.read_claude(1800, now=now + 60)["windows"]
+                self.assertEqual((window["used"], window["resets_at"]), (61, reset))
+                self.assertEqual(store.read_json(memory_path), remembered)
+
+    def test_out_of_range_usage_is_never_saved(self):
+        now = 10000
+        memory_path = store.state_dir() / "claude-windows.json"
+        valid = {"used_percentage": 55, "resets_at": now + 3 * DAY}
+        for used in (-1, 101):
+            with self.subTest(used=used):
+                full = {"rate_limits": {"five_hour": {"used_percentage": used, "resets_at": now + 3600},
+                                        "seven_day": valid}}
+                sensors.record_claude(json.dumps(full), now=now)
+                sensors.read_claude(1800, now=now)
+
+                self.assertEqual(store.read_json(memory_path),
+                                 {"7d": {"used": 55, "resets_at": now + 3 * DAY, "at": now}})
+
+    def test_invalid_remembered_entry_leaves_the_other_window_usable(self):
+        now = 10000
+        memory_path = store.state_dir() / "claude-windows.json"
+        weekly = {"used": 80, "resets_at": now + 3 * DAY, "at": now + 120}
+        invalid_entries = (
+            {**weekly, "used": 101},
+            {**weekly, "used": "x"},
+            {**weekly, "resets_at": "x"},
+            {**weekly, "at": "x"},
+            *({key: value for key, value in weekly.items() if key != missing} for missing in weekly),
+        )
+        five_hour = {"used_percentage": 40, "resets_at": now + 3600}
+        full = {"rate_limits": {"five_hour": five_hour,
+                                "seven_day": {"used_percentage": 55, "resets_at": now + 3 * DAY}}}
+        stale = {"rate_limits": {"five_hour": {**five_hour, "used_percentage": 10}}}
+        for entry in invalid_entries:
+            with self.subTest(entry=entry):
+                store.write_json(memory_path, {"7d": entry})
+                sensors.record_claude(json.dumps(full), now=now)
+                sensors.read_claude(1800, now=now)
+                sensors.record_claude(json.dumps(stale), now=now + 60)
+
+                reading = sensors.read_claude(1800, now=now + 60)
+                self.assertEqual({w["name"]: w["used"] for w in reading["windows"]}, {"5h": 40, "7d": 55})
+
+    def test_an_older_timestamp_can_still_replace_memory_with_fresher_usage(self):
+        now = 10000
+        reset = now + 3 * DAY
+        memory_path = store.state_dir() / "claude-windows.json"
+        for used, next_reset in ((5, reset + 7 * DAY), (70, reset + 600), (61, reset - 600)):
+            with self.subTest(used=used, next_reset=next_reset):
+                store.write_json(memory_path, {"7d": {"used": 61, "resets_at": reset, "at": now}})
+                self.assertEqual(self.read_weekly_snapshot(used, next_reset, now - 60), (used, next_reset))
+                self.assertEqual(store.read_json(memory_path),
+                                 {"7d": {"used": used, "resets_at": next_reset, "at": now - 60}})
+
+        self.read_weekly_snapshot(61, reset, now)
+        remembered = store.read_json(memory_path)
+        self.assertEqual(self.read_weekly_snapshot(50, reset, now - 60), (61, reset))
+        self.assertEqual(store.read_json(memory_path), remembered)
+
     def test_reset_time_jitter_counts_as_the_same_window(self):
         now = int(time.time())
         reset = now + 3 * DAY

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import calendar
 import json
+from math import isfinite
 import os
 import select
 import shutil
@@ -123,32 +124,48 @@ def _claude_windows(limits, observed, max_age_s, now):
     is remembered (with when it was seen), and a missing one is filled from memory while its reset
     is ahead and the memory is no older than max_age_s. Memory also replaces stale values from idle
     sessions. A memory read or write failure leaves the snapshot's own values available."""
-    windows, remembered, replacements = [], {}, {}
+    window_specs = (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS))
+    windows, replacements = [], {}
     try:
         with store.locked("claude-windows"):
             memory_path = store.state_dir() / "claude-windows.json"
             memory = store.read_json(memory_path)
             memory = memory if isinstance(memory, dict) else {}
             changed = False
-            for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
+            for key, name, length in window_specs:
+                prev = memory.get(name)
+                try:
+                    prev_used = float(prev["used"])
+                    prev_reset = float(prev["resets_at"])
+                    prev_at = float(prev["at"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    prev_reset = None
+                else:
+                    if not (0 <= prev_used <= 100.5 and isfinite(prev_reset) and isfinite(prev_at)):
+                        prev_reset = None
+
                 w = limits.get(key)
                 if w is None:
-                    remembered[name] = memory.get(name)
+                    if prev_reset is not None and prev_reset > now and now - prev_at <= max_age_s:
+                        replacements[name] = _window(name, prev_used, prev_reset, length, now)
                     continue
                 resets = w.get("resets_at")
                 resets = float(resets) if resets is not None else None
-                entry = {"used": float(w["used_percentage"]), "resets_at": resets, "at": observed}
-                prev = memory.get(name) if isinstance(memory.get(name), dict) else {}
-                if resets is not None and prev.get("resets_at") is not None:
-                    prev_reset = float(prev["resets_at"])
-                    reset_delta = prev_reset - resets
-                    same_window = abs(reset_delta) <= CLAUDE_RESET_TOLERANCE
-                    earlier_window = reset_delta > CLAUDE_RESET_TOLERANCE and prev_reset > now
-                    if earlier_window or (same_window and float(prev["used"]) > entry["used"]):
-                        replacements[name] = _window(name, prev["used"], prev_reset, length, now)
+                used = float(w["used_percentage"])
+                if prev_reset is not None:
+                    # A missing reset gives no evidence that the window changed.
+                    reset_delta = resets - prev_reset if resets is not None else 0
+                    same_window = prev_reset > now and abs(reset_delta) <= CLAUDE_RESET_TOLERANCE
+                    earlier_window = prev_reset > now and reset_delta < -CLAUDE_RESET_TOLERANCE
+                    if earlier_window or (same_window and prev_used > used):
+                        replacements[name] = _window(name, prev_used, prev_reset, length, now)
                         continue
-                # A reader holding an older snapshot never overwrites a newer entry.
-                if memory.get(name) != entry and observed >= float(prev.get("at") or 0):
+                    if observed < prev_at and not (same_window or reset_delta > 0):
+                        continue
+                if not (0 <= used <= 100.5 and (resets is None or isfinite(resets)) and isfinite(observed)):
+                    continue
+                entry = {"used": used, "resets_at": resets, "at": observed}
+                if prev != entry:
                     memory[name], changed = entry, True
             if changed:
                 try:
@@ -156,8 +173,8 @@ def _claude_windows(limits, observed, max_age_s, now):
                 except OSError:
                     pass  # memory is optional; what was read still applies
     except (KeyError, OSError, TypeError, ValueError):
-        remembered, replacements = {}, {}
-    for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
+        replacements = {}
+    for key, name, length in window_specs:
         if name in replacements:
             windows.append(replacements[name])
             continue
@@ -166,14 +183,6 @@ def _claude_windows(limits, observed, max_age_s, now):
             resets = w.get("resets_at")
             windows.append(_window(name, w["used_percentage"], float(resets) if resets is not None else None,
                                    length, now))
-            continue
-        old = remembered.get(name)
-        try:
-            if old and old.get("resets_at") is not None and float(old["resets_at"]) > now \
-                    and now - float(old["at"]) <= max_age_s:
-                windows.append(_window(name, float(old["used"]), float(old["resets_at"]), length, now))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            pass
     return windows
 
 
