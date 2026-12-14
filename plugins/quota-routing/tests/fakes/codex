@@ -5,6 +5,7 @@ AGENT_QUOTA_FAKE_CODEX_USED     "5h,7d" used percents for app-server (default "1
 AGENT_QUOTA_FAKE_CODEX_RPC      "ok" | "error" | "error_string" | "null" | "hang"
 AGENT_QUOTA_FAKE_CODEX_EXEC     "ok" | "empty" | "limit"
 AGENT_QUOTA_FAKE_CODEX_TRACE    file to append each argv to
+AGENT_QUOTA_FAKE_TOUCH          file an implement run writes in the working tree
 """
 import json
 import os
@@ -55,6 +56,10 @@ if args[:1] == ["exec"]:
     out = args[args.index("-o") + 1]
     if "-C" in args:
         os.chdir(args[args.index("-C") + 1])
+    touch = os.environ.get("AGENT_QUOTA_FAKE_TOUCH")
+    if touch and "workspace-write" in args:  # an implement run that edits a file
+        with open(touch, "w") as fh:
+            fh.write(f"{time.time()}\n")
     if mode == "ok":
         with open(out, "w") as fh:
             fh.write("Changed calc.py. Check printed ok.\n")

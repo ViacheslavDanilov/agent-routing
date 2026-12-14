@@ -77,7 +77,7 @@ agent-quota status            # numbers per pool
 agent-quota plan --refresh    # states and the route now
 delegate codex implement BRIEF.md
 delegate codex review --base main
-delegate agy review diff.patch BRIEF.md
+delegate agy review BRIEF.md --base main          # or: delegate agy review diff.patch BRIEF.md
 ```
 
 The session reads the route from the hook's note and follows the skill. You can ask it "what

@@ -14,12 +14,14 @@ here commits, pushes or installs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import unicodedata
@@ -121,6 +123,56 @@ def _mark_after_failure(pool, cfg, error_text):
         store.set_mark(pool, time.time() + 1800, "the run failed with a limit error", source="error")
         return True
     return False
+
+
+def _work_signature(workdir):
+    """What git sees as changed under --dir (modified, deleted and untracked files, each with a
+    hash of its content), to tell whether an implement run changed anything. Ignored files and
+    nested repositories are not in it. None outside git, or when git cannot list (the check is
+    then skipped)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        out = subprocess.run(["git", "-C", str(workdir), "ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"],
+                             capture_output=True, timeout=60, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    sig = set()
+    budget = [500_000_000]  # bytes hashed per snapshot; past it, size and mtime stand in
+    state = store.state_dir().resolve()
+    for rel in out.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not rel:
+            continue
+        full = Path(workdir) / rel
+        try:  # delegate's own reports and logs are not the worker's work
+            if full.resolve() == state or state in full.resolve().parents:
+                continue
+        except (OSError, RuntimeError):
+            pass
+        try:
+            if full.is_symlink():
+                sig.add((rel, "link", os.readlink(full)))
+            elif full.is_file() and full.stat().st_size <= min(MAX_HASH_BYTES, budget[0]):
+                budget[0] -= full.stat().st_size
+                sig.add((rel, full.stat().st_mode & 0o7777, hashlib.sha256(full.read_bytes()).hexdigest()))
+            else:
+                st = full.lstat()
+                sig.add((rel, st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.add((rel, None, None))
+    return frozenset(sig)
+
+
+def _require_a_change(pool, task, model, cfg, before, started, run, workdir, sig_before, extra):
+    """An implement run that left the tree as it found it produced nothing: exit 3, unparked."""
+    if sig_before is None or _work_signature(workdir) != sig_before:
+        return
+    # No workdir: _failed would list files that were dirty before the run as the run's changes.
+    _failed(pool, task, model, cfg, before, started,
+            "the run changed no file git tracks or would track (read its report: if the brief was already "
+            "met, or the change is only in ignored files, take it from there; otherwise use the next "
+            "option)", "", run, None, extra)
 
 
 def _dirty(workdir):
@@ -478,9 +530,8 @@ def _guard_violations(workdir, before, allow=()):
 
 def _run_dir(pool, task):
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    d = store.state_dir() / "runs" / f"{stamp}-{pool}-{task}-{os.getpid()}"
-    d.mkdir(parents=True, mode=0o700)
-    return d
+    (store.state_dir() / "runs").mkdir(parents=True, exist_ok=True, mode=0o700)
+    return Path(tempfile.mkdtemp(prefix=f"{stamp}-{pool}-{task}-{os.getpid()}-", dir=store.state_dir() / "runs"))
 
 
 def _prune_runs(keep_days=7):
@@ -642,6 +693,7 @@ def codex(args, cfg):
         cwd, timeout = str(workdir), 1800
 
     tree_before = _snapshot_tree(workdir, allow) if args.task == "implement" else None
+    sig_before = _work_signature(workdir) if args.task == "implement" else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd)
     log.write_text(f"$ {' '.join(cmd)}\n\n--- stdout\n{out}\n--- stderr\n{err}", encoding="utf-8")
@@ -652,6 +704,8 @@ def codex(args, cfg):
         problem = "timed out" if code is None else f"exit {code}" if code != 0 else "the run produced no report"
         _failed(pool, args.task, model, cfg, before, started, f"{problem} (a partial report is not a result)",
                 err[-4000:], run, workdir, {"exit": code})
+    if args.task == "implement":
+        _require_a_change(pool, args.task, model, cfg, before, started, run, workdir, sig_before, {"exit": code})
     _succeeded(pool, args.task, model, before, started, report, {"exit": code})
 
 
@@ -675,11 +729,64 @@ def _agy_result(path):
     return reply, None
 
 
+def _diff_against(workdir, base):
+    """The working tree of --dir against its merge base with BASE: committed and uncommitted
+    changes to tracked files, as `codex review --base` sees them. Untracked files are not in it."""
+    if not base or base.startswith("-"):
+        raise SystemExit(f"delegate: --base {base!r} is not a ref")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git = ["git", "-C", str(Path(workdir).resolve())]
+    try:
+        mb = subprocess.run(git + ["merge-base", base, "HEAD"], capture_output=True, text=True,
+                            timeout=60, env=env)
+        if mb.returncode != 0:
+            raise SystemExit(f"delegate: git found no merge base with {base} in {workdir}: {mb.stderr.strip()}")
+        # Only --dir, paths relative to it; bytes, so CRLF changes survive.
+        diff = subprocess.run(git + ["diff", "--no-color", "--no-ext-diff", "--relative", mb.stdout.strip(),
+                                     "--", "."], capture_output=True, timeout=120, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"delegate: git could not build the diff: {exc}") from exc
+    if diff.returncode != 0:
+        raise SystemExit(f"delegate: git diff failed: {diff.stderr.decode('utf-8', 'replace').strip()}")
+    text = diff.stdout.decode("utf-8", "replace")
+    if not text.strip():
+        raise SystemExit(f"delegate: no change against {base} in {workdir} (untracked files are not diffed)")
+    return text
+
+
+def _review_prompt(args):
+    """The whole review prompt, built before the quota gate so bad input is exit 2."""
+    parts = [
+        "You review one change. Everything you need is below. Do not call any tool, do not read "
+        "or write files, do not run commands and do not use skills: answer from the text alone.\n\n"
+        "Report only real problems, most severe first: bugs, security holes, data loss, a "
+        "mismatch with the brief. For each: the file and line, what goes wrong, and the input "
+        "that triggers it. No style remarks. If you find nothing, say so in one line."
+    ]
+    if not args.files and args.base is None:
+        raise SystemExit("delegate: give the files to review, --base REF, or both")
+    if args.focus:
+        parts.append(f"Focus: {args.focus}")
+    if args.base is not None:
+        parts.append(f"===== the change: git diff {args.base}... in {args.dir} =====\n\n"
+                     + _diff_against(args.dir, args.base))
+    for f in args.files:
+        p = Path(f)
+        if not p.is_file():
+            raise SystemExit(f"delegate: no file {f}")
+        parts.append(f"===== {f} =====\n\n{p.read_text(encoding='utf-8', errors='replace')}")
+    prompt = "\n\n".join(parts)
+    if len(prompt.encode("utf-8", "replace")) > 1_000_000:
+        raise SystemExit("delegate: the review is too large to inline (over 1 MB); narrow --dir or split it")
+    return prompt
+
+
 def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
     pool = _pool_for_model(model)
     workdir, allow, tree_before = None, (), None
+    review_prompt = _review_prompt(args) if args.task == "review" else None
     if args.task == "implement":
         workdir = Path(args.dir).resolve()
         allow = Scope(_allowed_prefixes(workdir, args.allow), *_extra_protected(workdir))
@@ -720,24 +827,8 @@ def agy(args, cfg):
             "When done, reply with the files you changed and anything you could not do."
         )
         mode, cwd, timeout = "accept-edits", str(workdir), 2400
-    else:  # review: everything inlined, no tool at all
-        parts = [
-            "You review one change. Everything you need is below. Do not call any tool, do not read "
-            "or write files, do not run commands and do not use skills: answer from the text alone.\n\n"
-            "Report only real problems, most severe first: bugs, security holes, data loss, a "
-            "mismatch with the brief. For each: the file and line, what goes wrong, and the input "
-            "that triggers it. No style remarks. If you find nothing, say so in one line."
-        ]
-        if args.focus:
-            parts.append(f"Focus: {args.focus}")
-        for f in args.files:
-            p = Path(f)
-            if not p.is_file():
-                raise SystemExit(f"delegate: no file {f}")
-            parts.append(f"===== {f} =====\n\n{p.read_text(encoding='utf-8', errors='replace')}")
-        prompt = "\n\n".join(parts)
-        if len(prompt) > 1_000_000:
-            raise SystemExit("delegate: the files are too large to inline (over 1 MB)")
+    else:  # review: everything inlined, no tool at all; the prompt was built before the gate
+        prompt = review_prompt
         settings = {"toolPermission": "strict", "permissions": {"deny": ["command(*)"]}}
         mode, cwd, timeout = "plan", str(run), 900  # an empty folder: nothing to find
 
@@ -746,6 +837,7 @@ def agy(args, cfg):
            json.dumps(settings), "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
     if workdir is not None and tree_before is None:
         tree_before = _snapshot_tree(workdir, allow)
+    sig_before = _work_signature(workdir) if workdir is not None else None
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
     out_json.write_text(out, encoding="utf-8")
@@ -763,6 +855,9 @@ def agy(args, cfg):
         _say("warning: a deny rule refused one of the worker's actions (a command or a protected path); "
              "check the diff and the report for what it skipped")
     report.write_text(reply + "\n", encoding="utf-8")
+    if workdir is not None:
+        _require_a_change(pool, args.task, model, cfg, before, started, run, workdir, sig_before,
+                          {"exit": code, "tokens": tokens})
     _succeeded(pool, args.task, model, before, started, report, {"exit": code, "tokens": tokens})
 
 
@@ -802,7 +897,9 @@ def build_parser():
     ai.add_argument("--model")
     ai.add_argument("--allow", action="append", metavar="FOLDER", help=allow_help)
     ar = asub.add_parser("review")
-    ar.add_argument("files", nargs="+")
+    ar.add_argument("files", nargs="*", help="the brief and any file to inline (a diff, the files it touches)")
+    ar.add_argument("--base", help="inline the diff of --dir against its merge base with this ref")
+    ar.add_argument("--dir", default=".")
     ar.add_argument("--model")
     ar.add_argument("--focus")
     return p
