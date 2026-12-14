@@ -139,6 +139,7 @@ def _work_signature(workdir):
     if out.returncode != 0:
         return None
     sig = set()
+    budget = [500_000_000]  # bytes hashed per snapshot; past it, size and mtime stand in
     state = store.state_dir().resolve()
     for rel in out.stdout.decode("utf-8", "surrogateescape").split("\0"):
         if not rel:
@@ -152,7 +153,8 @@ def _work_signature(workdir):
         try:
             if full.is_symlink():
                 sig.add((rel, "link", os.readlink(full)))
-            elif full.is_file() and full.stat().st_size <= MAX_HASH_BYTES:
+            elif full.is_file() and full.stat().st_size <= min(MAX_HASH_BYTES, budget[0]):
+                budget[0] -= full.stat().st_size
                 sig.add((rel, full.stat().st_mode & 0o7777, hashlib.sha256(full.read_bytes()).hexdigest()))
             else:
                 st = full.lstat()
@@ -774,7 +776,7 @@ def _review_prompt(args):
             raise SystemExit(f"delegate: no file {f}")
         parts.append(f"===== {f} =====\n\n{p.read_text(encoding='utf-8', errors='replace')}")
     prompt = "\n\n".join(parts)
-    if len(prompt.encode("utf-8")) > 1_000_000:
+    if len(prompt.encode("utf-8", "replace")) > 1_000_000:
         raise SystemExit("delegate: the review is too large to inline (over 1 MB); narrow --dir or split it")
     return prompt
 
