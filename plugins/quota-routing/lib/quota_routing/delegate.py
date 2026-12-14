@@ -175,9 +175,10 @@ def _under(rel_parts, prefix):
 class Scope(tuple):
     """The --allow folders, plus the paths the project itself protects (PROTECT_FILES)."""
 
-    def __new__(cls, allow=(), extra=()):
+    def __new__(cls, allow=(), extra=(), outside=()):
         obj = super().__new__(cls, allow)
-        obj.extra = tuple(extra)
+        obj.extra = tuple(extra)  # parts relative to --dir
+        obj.outside = tuple(outside)  # absolute paths of listed entries outside --dir
         return obj
 
 
@@ -192,29 +193,41 @@ def _fold(part):
 
 
 def _repo_root(workdir):
+    """(repository root, --dir's parts below it), both in their on-disk spelling, found by git
+    with every GIT_* variable removed so a hook's environment cannot point it elsewhere. Outside a
+    repository (or when git fails) the root is --dir itself."""
+    work = Path(workdir).resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        out = subprocess.run(["git", "-C", str(workdir), "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["git", "-C", str(work), "rev-parse", "--show-toplevel", "--show-prefix"],
+                             capture_output=True, text=True, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired):
-        return Path(workdir).resolve()
-    top = out.stdout.strip()
-    return Path(top).resolve() if out.returncode == 0 and top else Path(workdir).resolve()
+        _say(f"note: git could not place {work}; delegate-protect is read from it")
+        return work, ()
+    lines = out.stdout.splitlines()
+    if out.returncode != 0 or not lines or not lines[0].strip():
+        return work, ()
+    prefix = lines[1].strip() if len(lines) > 1 else ""
+    return Path(lines[0].strip()).resolve(), tuple(Path(prefix).parts)
 
 
 def _extra_protected(workdir):
-    """The paths the project protects, read from PROTECT_FILES at the repository root and mapped
-    onto --dir. Each is kept as written and, when a link on the way points elsewhere inside the
+    """(extra, outside): the paths the project protects, read from PROTECT_FILES at the repository
+    root and mapped onto --dir. Each is kept as written and, when a link on the way points elsewhere inside the
     repository, as resolved too, so an edit at the real location is caught. A list that is a link
     or not a file, or an entry that is empty, `.`, or leads outside the repository, is a usage
-    error. An entry outside --dir is dropped: the worker cannot write there."""
+    error. An entry outside --dir comes back as an absolute path in outside."""
     work = Path(workdir).resolve()
-    repo = _repo_root(work)
+    repo, prefix = _repo_root(work)
+    if any(p.casefold() in PROTECTED_FOLDED for p in prefix):
+        raise SystemExit(f"delegate: --dir {work} lies inside a protected folder; give the repository or a "
+                         "code folder outside .git, .claude, .agents and the like")
     found = []
     for name in PROTECT_FILES:
         f = repo / name
         if not (f.exists() or f.is_symlink()):
             continue
-        if f.is_symlink() or not f.is_file():
+        if f.is_symlink() or not f.is_file() or f.resolve() != repo / name:
             raise SystemExit(f"delegate: {name} must be a plain file in the repository, not a link or a folder")
         try:
             text = f.read_text(encoding="utf-8-sig")
@@ -234,20 +247,24 @@ def _extra_protected(workdir):
                 real = (repo / line).resolve().relative_to(repo)
             except (ValueError, RuntimeError):
                 raise SystemExit(f"delegate: {name}:{n}: {line!r} leads outside the repository") from None
-            if not (repo / path).exists():
+            if not (repo / line).exists():
                 _say(f"note: {name}:{n}: {line!r} matches nothing yet; it is still protected")
             found += [path] if real == path else [path, real]
-    out = []
+    # Mapped onto --dir by folded names, so neither the list's nor --dir's spelling matters.
+    want = tuple(_fold(p) for p in prefix)
+    out, outside = [], []
     for path in found:
-        full = repo / path
-        if work == full or full in work.parents:
-            out.append(())  # --dir lies inside a protected path: every change fails the run
-            continue
-        try:
-            out.append(full.relative_to(work).parts)
-        except ValueError:
-            continue
-    return tuple(out)
+        got = tuple(_fold(p) for p in path.parts)
+        if want[:len(got)] == got:
+            raise SystemExit(f"delegate: --dir {work} lies inside {'/'.join(path.parts)}, which delegate-protect "
+                             "lists; a run there could change nothing")
+        if got[:len(want)] == want:
+            out.append(path.parts[len(want):])
+        else:
+            # Outside --dir. A worker reaches it only through a link, so it is fingerprinted at
+            # its real place before and after the run.
+            outside.append(repo / path)
+    return tuple(out), tuple(outside)
 
 
 def _protected(rel_parts, allow=()):
@@ -375,6 +392,12 @@ def _tree_state(workdir, allow=()):
             rel = rel_dir / name
             if full.is_symlink() or _protected(rel.parts, allow):
                 state[str(rel)] = _fingerprint(full)
+    for far in getattr(allow, "outside", ()):
+        targets = [far] if not far.is_dir() or far.is_symlink() else \
+            [Path(d) / n for d, ds, fs in os.walk(far, followlinks=False, onerror=errors.append) for n in ds + fs]
+        for t in targets:
+            if t.exists() or t.is_symlink():
+                state["@" + str(t)] = _fingerprint(t)
     if errors:
         raise OSError(f"cannot walk {root}: {errors[0]}")
     return state
@@ -392,6 +415,9 @@ def _guard_violations(workdir, before, allow=()):
             continue
         fp = after.get(rel)
         parts = Path(rel).parts
+        if rel.startswith("@"):
+            bad.append(f"{rel[1:]} (listed in delegate-protect, outside --dir)")
+            continue
         if fp and fp.startswith("link:") and not _protected(parts, allow):
             if any(_under(parts, a) for a in allow):
                 bad.append(f"{rel} (symlink inside an allowed folder)")
@@ -535,7 +561,7 @@ def codex(args, cfg):
     workdir = Path(args.dir).resolve()
     # A bad value is exit 2 on any worker, so it is checked before the quota gate.
     allow = Scope(_allowed_prefixes(workdir, getattr(args, "allow", None)),
-                  _extra_protected(workdir) if args.task == "implement" else ())
+                  *(_extra_protected(workdir) if args.task == "implement" else ()))
     before = _gate(pool, cfg, "codex")
     model = _codex_model(cfg, args.model)
     effort = args.effort or cfg["models"]["codex_effort"]
@@ -616,10 +642,11 @@ def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
     pool = _pool_for_model(model)
-    workdir, allow = None, ()
+    workdir, allow, tree_before = None, (), None
     if args.task == "implement":
         workdir = Path(args.dir).resolve()
-        allow = Scope(_allowed_prefixes(workdir, args.allow), _extra_protected(workdir))
+        allow = Scope(_allowed_prefixes(workdir, args.allow), *_extra_protected(workdir))
+        tree_before = _snapshot_tree(workdir, allow)
     before = _gate(pool, cfg, "agy")
     run = _run_dir(pool, args.task)
     out_json, err_txt, report = run / "out.json", run / "err.txt", run / "report.md"
@@ -638,7 +665,11 @@ def agy(args, cfg):
             "permissions": {
                 "allow": [f"read_file({workdir})", f"read_file({brief})", f"write_file({workdir})"],
                 "deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-                + _agy_denies(workdir, allow),
+                + _agy_denies(workdir, allow)
+                # A write through an existing link lands wherever it points, which the walk
+                # after the run does not follow, so every existing link is denied too.
+                + [f"write_file({workdir / rel})" for rel, fp in tree_before.items()
+                   if fp.startswith("link:") and not rel.startswith("@")],
             },
         }
         if len(json.dumps(settings)) > AGY_SETTINGS_MAX:
@@ -677,7 +708,8 @@ def agy(args, cfg):
     # The prompt goes through stdin: argv is capped at 128 KiB per argument on Linux.
     cmd = ["agy", "--model", model, "--mode", mode, "--disable-slash-commands", "--settings",
            json.dumps(settings), "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
-    tree_before = _snapshot_tree(workdir, allow) if workdir is not None else None
+    if workdir is not None and tree_before is None:
+        tree_before = _snapshot_tree(workdir, allow)
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
     out_json.write_text(out, encoding="utf-8")

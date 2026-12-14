@@ -90,7 +90,8 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - A project protects more paths in `.agents/delegate-protect` (or `.claude/delegate-protect`),
   committed at the repository root: one path per line, relative to that root, whole-line `#`
   comments. Use it for files that encode a rule rather than code, such as a renderer that holds a
-  design system. It applies to any `--dir`. Workers are told, Antigravity is denied them, and a
+  design system. It applies to any `--dir` in that repository (a submodule reads its own list),
+  and a `--dir` inside a protected folder is refused. Workers are told, Antigravity is denied them, and a
   run that changes one fails (exit 3) after the check; Codex is not stopped earlier. A bad line
   is exit 2 with `file:line`. Version 0.3.0 or later reads it: check `delegate --version`.
 - Code that lives in a skill (such as `.agents/skills/<name>/scripts/`) is protected too. When

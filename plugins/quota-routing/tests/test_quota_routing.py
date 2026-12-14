@@ -685,7 +685,7 @@ class Delegate(Isolated):
         (scripts / "render.mjs").write_text("rules\n")
         self.protect(".agents/skills/x/scripts/render.mjs")
         allow = delegate.Scope(delegate._allowed_prefixes(self.repo, [".agents/skills/x/scripts"]),
-                               delegate._extra_protected(self.repo))
+                               *delegate._extra_protected(self.repo))
         before = delegate._tree_state(self.repo, allow)
         (scripts / "render.mjs").write_text("changed\n")
         (scripts / "a.mjs").write_text("export const a = 5;\n")
@@ -699,7 +699,7 @@ class Delegate(Isolated):
         (self.repo / "src").mkdir()
         (self.repo / "src" / "theme.css").write_text("a\n")
         self.protect("src/theme.css")
-        allow = delegate.Scope((), delegate._extra_protected(self.repo))
+        allow = delegate.Scope((), *delegate._extra_protected(self.repo))
         before = delegate._tree_state(self.repo, allow)
         (self.repo / "src" / "theme.css").write_text("b\n")
         self.assertEqual(delegate._guard_violations(self.repo, before, allow), ["src/theme.css"])
@@ -710,7 +710,7 @@ class Delegate(Isolated):
         (self.repo / "real" / "theme.css").write_text("a\n")
         os.symlink("real", self.repo / "alias")
         self.protect("alias/theme.css")
-        allow = delegate.Scope((), delegate._extra_protected(self.repo))
+        allow = delegate.Scope((), *delegate._extra_protected(self.repo))
         before = delegate._tree_state(self.repo, allow)
         (self.repo / "real" / "theme.css").write_text("b\n")
         self.assertEqual(delegate._guard_violations(self.repo, before, allow), ["real/theme.css"])
@@ -727,9 +727,30 @@ class Delegate(Isolated):
         (self.repo / "pkg" / "src").mkdir(parents=True)
         (self.repo / "pkg" / "src" / "theme.css").write_text("a\n")
         self.protect("pkg/src/theme.css", "pkg")
-        extra = delegate._extra_protected(self.repo / "pkg" / "src")
-        self.assertIn(("theme.css",), extra)
-        self.assertIn((), extra)  # --dir inside a protected folder: everything is closed
+        with self.assertRaises(SystemExit):  # --dir inside a listed folder
+            delegate._extra_protected(self.repo / "pkg" / "src")
+        self.protect("pkg/src/theme.css")
+        extra, _ = delegate._extra_protected(self.repo / "pkg" / "src")
+        self.assertEqual(extra, (("theme.css",),))
+        if (self.repo / "PKG").exists():  # case-insensitive file system: a --dir in another case
+            extra, _ = delegate._extra_protected(self.repo / "PKG" / "SRC")
+            self.assertEqual(extra, (("theme.css",),))
+
+    def test_dir_inside_a_protected_folder_is_refused(self):
+        self.git_repo()
+        (self.repo / ".claude").mkdir()
+        code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(self.repo / ".claude"))
+        self.assertEqual(code, 2, err)
+
+    def test_repo_root_ignores_git_environment(self):
+        self.git_repo()
+        (self.repo / "src").mkdir()
+        other = self.dir / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+            repo, prefix = delegate._repo_root(self.repo / "src")
+        self.assertEqual(repo, self.repo.resolve())
+        self.assertEqual(prefix, ("src",))
 
     def test_project_protect_list_handles_bom_links_and_bad_entries(self):
         self.git_repo()
@@ -737,7 +758,7 @@ class Delegate(Isolated):
         f = self.repo / ".agents" / "delegate-protect"
         f.parent.mkdir()
         f.write_bytes("\ufeffsrc/theme.css\n".encode("utf-8"))
-        self.assertEqual(delegate._extra_protected(self.repo), (("src", "theme.css"),))
+        self.assertEqual(delegate._extra_protected(self.repo)[0], (("src", "theme.css"),))
         for bad in (".", "src/..", "/etc/hosts", "src\\theme.css", "..\\out"):
             with self.subTest(bad=bad):
                 f.write_text(bad + "\n")
@@ -759,14 +780,40 @@ class Delegate(Isolated):
         (self.repo / "a").mkdir()
         os.symlink("../deep/sub", self.repo / "a" / "link")
         self.protect("a/link/../rules.json")
-        self.assertIn(("deep", "rules.json"), delegate._extra_protected(self.repo))
+        self.assertIn(("deep", "rules.json"), delegate._extra_protected(self.repo)[0])
+
+    def test_listed_path_outside_dir_is_watched_at_its_real_place(self):
+        self.git_repo()
+        (self.repo / "rules").mkdir()
+        (self.repo / "rules" / "render.mjs").write_text("a\n")
+        (self.repo / "pkg").mkdir()
+        os.symlink("../rules", self.repo / "pkg" / "link")
+        self.protect("rules/render.mjs")
+        work = (self.repo / "pkg").resolve()
+        allow = delegate.Scope((), *delegate._extra_protected(work))
+        self.assertEqual(allow.extra, ())
+        before = delegate._tree_state(work, allow)
+        (self.repo / "pkg" / "link" / "render.mjs").write_text("b\n")
+        bad = delegate._guard_violations(work, before, allow)
+        self.assertEqual(len(bad), 1)
+        self.assertIn("render.mjs (listed in delegate-protect, outside --dir)", bad[0])
+
+    def test_agy_denies_writes_through_existing_links(self):
+        self.git_repo()
+        (self.repo / "real").mkdir()
+        os.symlink("real", self.repo / "alias")
+        code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
+        self.assertEqual(code, 0, err)
+        call = self.calls("--output-format")[0]
+        deny = json.loads(call[call.index("--settings") + 1])["permissions"]["deny"]
+        self.assertIn(f"write_file({self.repo.resolve() / 'alias'})", deny)
 
     def test_guard_flags_a_new_link_to_a_listed_path(self):
         self.git_repo()
         (self.repo / "rules").mkdir()
         (self.repo / "rules" / "render.mjs").write_text("a\n")
         self.protect("rules/render.mjs")
-        allow = delegate.Scope((), delegate._extra_protected(self.repo))
+        allow = delegate.Scope((), *delegate._extra_protected(self.repo))
         before = delegate._tree_state(self.repo, allow)
         os.symlink("rules/render.mjs", self.repo / "alias.mjs")
         self.assertEqual(delegate._guard_violations(self.repo, before, allow),
