@@ -107,8 +107,9 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
   still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after.
-  The note shows the median 5h-window cost of one run of each kind from it: multiply by the
-  runs you plan before spending a `surplus`, since the 5h window fills long before the week.
+  The note shows the median 5h-window cost of one run of each kind, from runs that ran alone
+  on their pool. Use it to size a batch before spending a `surplus`: the 5h window fills long
+  before the week. Parallel runs on one pool may cost less than the sum.
 - `agent-quota clear <pool>` forgets an `exhausted` mark once you know the pool is back.
 - `delegate --version` and `agent-quota --version` print the installed version. A session keeps
   the version it started with on its PATH; a newer one needs a new session. A flag the running

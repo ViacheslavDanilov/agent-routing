@@ -419,6 +419,17 @@ class Costs(unittest.TestCase):
         self.assertEqual(policy.run_costs(recs), {("codex", "plan"): 0.3999999999999999})
         self.assertIn("codex plan <1%", policy.cost_line(policy.run_costs(recs)))
 
+    def test_overlapping_runs_are_left_out(self):
+        recs = [{"ok": True, "pool": "codex", "task": "review", "at": 100, "seconds": 50,
+                 "before": {"5h": 10}, "after": {"5h": 30}},
+                {"ok": True, "pool": "codex", "task": "review", "at": 120, "seconds": 50,
+                 "before": {"5h": 12}, "after": {"5h": 32}},
+                {"ok": True, "pool": "codex", "task": "review", "at": 500, "seconds": 50,
+                 "before": {"5h": 32}, "after": {"5h": 37}},
+                {"ok": True, "pool": "agy-gemini", "task": "review", "at": 110, "seconds": 50,
+                 "before": {"5h": 1}, "after": {"5h": 4}}]
+        self.assertEqual(policy.run_costs(recs), {("codex", "review"): 5.0, ("agy-gemini", "review"): 3.0})
+
     def test_median_cost_per_kind_skips_failures_and_resets(self):
         recs = [
             {"ok": True, "pool": "codex", "task": "review", "before": {"5h": 10}, "after": {"5h": 16}},
@@ -801,13 +812,20 @@ class Delegate(Isolated):
         subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-q", str(wt)], check=True)
         self.assertEqual(delegate._extra_protected(wt), ((), ()))
 
+    def test_a_repository_rooted_in_a_protected_folder_is_refused(self):
+        cfg = self.dir / "home" / ".claude"
+        (cfg / "skills").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(cfg)], check=True)
+        with self.assertRaises(SystemExit):
+            delegate._extra_protected(cfg / "skills")
+
     def test_repo_root_ignores_git_environment(self):
         self.git_repo()
         (self.repo / "src").mkdir()
         other = self.dir / "other"
         subprocess.run(["git", "init", "-q", str(other)], check=True)
         with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
-            repo, prefix = delegate._repo_root(self.repo / "src")
+            repo, prefix, _ = delegate._repo_root(self.repo / "src")
         self.assertEqual(repo, self.repo.resolve())
         self.assertEqual(prefix, ("src",))
 

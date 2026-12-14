@@ -258,7 +258,26 @@ def summary_line(pool, state, reasons, reading):
 
 def run_costs(records, keep=20):
     """{(pool, task): median 5h-window points one run used}, from the last `keep` successful runs
-    of each kind in the ledger. Runs that overlap make each look dearer, so it is an upper guide."""
+    of each kind in the ledger that ran alone on their pool."""
+    # A run that overlapped another run on the same pool shares the window's movement with it,
+    # so its before/after is not one run's cost: such runs are left out.
+    spans = {}
+    for rec in records:
+        if isinstance(rec, dict) and isinstance(rec.get("pool"), str):
+            try:
+                end = float(rec["at"])
+                spans.setdefault(rec["pool"], []).append((end - float(rec.get("seconds") or 0), end, id(rec)))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+
+    def overlaps(rec):
+        try:
+            end = float(rec["at"])
+            start = end - float(rec.get("seconds") or 0)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False  # no times recorded: nothing to compare
+        return any(s < end and start < e for s, e, i in spans.get(rec["pool"], ()) if i != id(rec))
+
     by_kind = {}
     for rec in records:
         if not isinstance(rec, dict) or not rec.get("ok"):
@@ -272,6 +291,8 @@ def run_costs(records, keep=20):
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
             continue
         if not math.isfinite(used) or used < 0:  # garbage, or the window reset during the run
+            continue
+        if overlaps(rec):
             continue
         by_kind.setdefault((pool, task), []).append(used)
     out = {}
