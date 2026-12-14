@@ -71,6 +71,7 @@ delegate codex implement BRIEF.md [--dir .] [--effort high]   # edits the tree, 
                                     [--allow .agents/skills/x/scripts]  # code under .agents/
 delegate codex plan BRIEF.md                                    # read-only plan
 delegate codex review --base main                               # read-only bug hunt on the branch
+delegate codex review --base <reviewed-sha>                     # delta: only the commits since then
 delegate agy implement BRIEF.md [--model gemini-4-neon-high]    # edits --dir only, no shell
 delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined, no tools at all
 ```
@@ -82,9 +83,17 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
   `.github`, `AGENTS.md`, `.env` and similar), without ending the run; `delegate` warns, and
   the diff and the report show what was skipped. A read or write outside the allowed folders
   needs an approval nobody can give: it ends the run, exit 3.
-- After every implementation `delegate` checks the files the run changed. A protected name at
-  any depth (any case), or a symlink out of the tree, fails the run with exit 3 and a list of
-  paths to discard first.
+- After every implementation, on Codex and Antigravity alike, `delegate` checks the files the
+  run changed. A protected name at any depth (any case), a path the project protects, or a
+  symlink out of the tree fails the run with exit 3 and a list of paths to discard first. The
+  worker has already spent quota by then, so name in the brief only what it may change.
+- A project protects more paths in `.agents/delegate-protect` (or `.claude/delegate-protect`),
+  committed at the repository root: one path per line, relative to that root, whole-line `#`
+  comments. Use it for files that encode a rule rather than code, such as a renderer that holds a
+  design system. It applies to any `--dir` in that repository (a submodule reads its own list),
+  and a `--dir` inside a protected folder is refused. Workers are told, Antigravity is denied them, and a
+  run that changes one fails (exit 3) after the check; Codex is not stopped earlier. A bad line
+  is exit 2 with `file:line`. Version 0.3.0 or later reads it: check `delegate --version`.
 - Code that lives in a skill (such as `.agents/skills/<name>/scripts/`) is protected too. When
   the brief is about such code, pass that folder with `--allow .agents/skills/<name>/scripts`
   (`src`, `lib`, `bin` and `tests` also work; repeat for more). Only a skill's code folder
@@ -100,3 +109,6 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after,
   so the cost of a job can be measured.
 - `agent-quota clear <pool>` forgets an `exhausted` mark once you know the pool is back.
+- `delegate --version` and `agent-quota --version` print the installed version. A session keeps
+  the version it started with on its PATH; a newer one needs a new session. A flag the running
+  version lacks exits 2: treat that like exit 3.

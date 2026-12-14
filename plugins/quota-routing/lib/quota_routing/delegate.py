@@ -25,7 +25,7 @@ import traceback
 import unicodedata
 from pathlib import Path
 
-from . import policy, sensors, store
+from . import plugin_version, policy, sensors, store
 
 UNAVAILABLE = 3
 
@@ -140,8 +140,9 @@ SKILL_ROOTS = {".agents", ".claude"}
 CODE_DIRS = {"scripts", "src", "lib", "bin", "tests", "test"}
 # Paths under a lifted .agents or .claude that Antigravity is denied whether they exist or not.
 WELL_KNOWN = ("settings.json", "settings.local.json", "hooks", "agents", "commands", "rules",
-              "output-styles", "AGENTS.md", "CLAUDE.md", ".mcp.json")
+              "output-styles", "AGENTS.md", "CLAUDE.md", ".mcp.json", "delegate-protect")
 AGY_SETTINGS_MAX = 100_000  # Linux caps one argument at 128 KiB
+OUTSIDE_KEY = "\0outside:"  # no relative path holds a NUL, so these keys never meet a real one
 
 
 # Inside any .git folder everything is watched except bulk data that cannot change what git
@@ -172,10 +173,111 @@ def _under(rel_parts, prefix):
     return tuple(rel_parts[:len(prefix)]) == prefix
 
 
+class Scope(tuple):
+    """The --allow folders, plus the paths the project itself protects (PROTECT_FILES)."""
+
+    def __new__(cls, allow=(), extra=(), outside=()):
+        obj = super().__new__(cls, allow)
+        obj.extra = tuple(extra)  # parts relative to --dir
+        obj.outside = tuple(outside)  # absolute paths of listed entries outside --dir
+        return obj
+
+
+# A project lists more paths no worker may change, one per line, relative to the repository
+# root: files whose content is a rule rather than code, such as a renderer that encodes a design
+# system. Both locations are themselves protected, so a worker cannot edit the list.
+PROTECT_FILES = (".agents/delegate-protect", ".claude/delegate-protect")
+
+
+def _fold(part):
+    return unicodedata.normalize("NFC", part).casefold()
+
+
+def _repo_root(workdir):
+    """(repository root, --dir's parts below it), both in their on-disk spelling, found by git
+    with every GIT_* variable removed so a hook's environment cannot point it elsewhere. Outside a
+    repository (or when git fails) the root is --dir itself."""
+    work = Path(workdir).resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        out = subprocess.run(["git", "-C", str(work), "rev-parse", "--show-toplevel", "--show-prefix"],
+                             capture_output=True, text=True, timeout=30, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        _say(f"note: git could not place {work}; delegate-protect is read from it")
+        return work, ()
+    lines = out.stdout.splitlines()
+    if out.returncode != 0 or not lines or not lines[0].strip():
+        return work, ()
+    prefix = lines[1].strip() if len(lines) > 1 else ""
+    return Path(lines[0].strip()).resolve(), tuple(Path(prefix).parts)
+
+
+def _extra_protected(workdir):
+    """(extra, outside): the paths the project protects, read from PROTECT_FILES at the repository
+    root and mapped onto --dir. Each is kept as written and, when a link on the way points elsewhere inside the
+    repository, as resolved too, so an edit at the real location is caught. A list that is a link
+    or not a file, or an entry that is empty, `.`, or leads outside the repository, is a usage
+    error. An entry outside --dir comes back as an absolute path in outside."""
+    work = Path(workdir).resolve()
+    repo, prefix = _repo_root(work)
+    # git gives no prefix inside .git or outside a repository, so the folder's own name counts too.
+    if any(p.casefold() in PROTECTED_FOLDED for p in prefix) or work.name.casefold() in PROTECTED_FOLDED \
+            or any(p.casefold() == ".git" for p in work.parts):
+        raise SystemExit(f"delegate: --dir {work} lies inside a protected folder; give the repository or a "
+                         "code folder outside .git, .claude, .agents and the like")
+    found = []
+    for name in PROTECT_FILES:
+        f = repo / name
+        if not (f.exists() or f.is_symlink()):
+            continue
+        if f.is_symlink() or not f.is_file() or f.resolve() != repo / name:
+            raise SystemExit(f"delegate: {name} must be a plain file in the repository, not a link or a folder")
+        try:
+            text = f.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SystemExit(f"delegate: cannot read {name} as UTF-8: {exc}") from None
+        for n, line in enumerate(text.splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            path = Path(os.path.normpath(line))
+            if "\\" in line or path.is_absolute() or path.parts[:1] == ("..",) or not path.parts \
+                    or path.parts == (".",):
+                raise SystemExit(f"delegate: {name}:{n}: {line!r} must name a path inside the repository, "
+                                 "with / between folders")
+            try:
+                # Resolved from the line as written: `a/link/../x` follows the link before the `..`.
+                real = (repo / line).resolve().relative_to(repo)
+            except (ValueError, RuntimeError):
+                raise SystemExit(f"delegate: {name}:{n}: {line!r} leads outside the repository") from None
+            if not (repo / line).exists():
+                _say(f"note: {name}:{n}: {line!r} matches nothing yet; it is still protected")
+            found += [path] if real == path else [path, real]
+    # Mapped onto --dir by folded names, so neither the list's nor --dir's spelling matters.
+    want = tuple(_fold(p) for p in prefix)
+    out, outside = [], []
+    for path in found:
+        got = tuple(_fold(p) for p in path.parts)
+        if want[:len(got)] == got:
+            raise SystemExit(f"delegate: --dir {work} lies inside {'/'.join(path.parts)}, which delegate-protect "
+                             "lists; a run there could change nothing")
+        if got[:len(want)] == want:
+            out.append(path.parts[len(want):])
+        else:
+            # Outside --dir. A worker reaches it only through a link, so it is fingerprinted at
+            # its real place before and after the run.
+            outside.append(repo / path)
+    return tuple(out), tuple(outside)
+
+
 def _protected(rel_parts, allow=()):
-    """A protected name at any depth, compared without case. Inside an --allow folder (matched by
-    its exact on-disk names) only a nested protected name or a Markdown file stays protected:
-    Markdown in a skill is instructions."""
+    """A protected name at any depth, compared without case, or a path the project protects.
+    Inside an --allow folder (matched by its exact on-disk names) only a nested protected name or
+    a Markdown file stays protected: Markdown in a skill is instructions."""
+    folded = tuple(_fold(p) for p in rel_parts)
+    for e in getattr(allow, "extra", ()):
+        if folded[:len(e)] == tuple(_fold(p) for p in e):
+            return True
     for prefix in allow:
         if _under(rel_parts, prefix):
             rest = rel_parts[len(prefix):]
@@ -241,6 +343,7 @@ def _agy_denies(workdir, allow):
     root = Path(workdir)
     lifted = {a[0].casefold() for a in allow}
     denies = [root / p for p in PROTECTED if p.casefold() not in lifted]
+    denies += [root.joinpath(*e) for e in getattr(allow, "extra", ())]
     for a in allow:
         denies += [root / a[0] / w for w in WELL_KNOWN]
         denies.append(root.joinpath(*a[:3]) / "SKILL.md")
@@ -292,9 +395,33 @@ def _tree_state(workdir, allow=()):
             rel = rel_dir / name
             if full.is_symlink() or _protected(rel.parts, allow):
                 state[str(rel)] = _fingerprint(full)
+    for far in getattr(allow, "outside", ()):
+        targets = [far] if not far.is_dir() or far.is_symlink() else \
+            [Path(d) / n for d, ds, fs in os.walk(far, followlinks=False, onerror=errors.append) for n in ds + fs]
+        for t in targets:
+            if t.exists() or t.is_symlink():
+                state[OUTSIDE_KEY + str(t)] = _fingerprint(t)
     if errors:
         raise OSError(f"cannot walk {root}: {errors[0]}")
     return state
+
+
+def _risky_links(workdir, state, allow=()):
+    """Existing links a write could pass through to land where the walk after the run does not
+    look: a target outside --dir, a protected or listed target, or a loop."""
+    root = Path(workdir).resolve()
+    out = []
+    for rel, fp in state.items():
+        if rel.startswith(OUTSIDE_KEY) or not fp.startswith("link:"):
+            continue
+        try:
+            target = (root / rel).resolve().relative_to(root)
+        except (ValueError, RuntimeError, OSError):
+            out.append(rel)
+            continue
+        if _protected(target.parts, Scope((), getattr(allow, "extra", ()))):
+            out.append(rel)
+    return out
 
 
 def _guard_violations(workdir, before, allow=()):
@@ -309,6 +436,9 @@ def _guard_violations(workdir, before, allow=()):
             continue
         fp = after.get(rel)
         parts = Path(rel).parts
+        if rel.startswith(OUTSIDE_KEY):
+            bad.append(f"{rel[len(OUTSIDE_KEY):]} (listed in delegate-protect, outside --dir)")
+            continue
         if fp and fp.startswith("link:") and not _protected(parts, allow):
             if any(_under(parts, a) for a in allow):
                 bad.append(f"{rel} (symlink inside an allowed folder)")
@@ -322,7 +452,7 @@ def _guard_violations(workdir, before, allow=()):
             except ValueError:
                 bad.append(f"{rel} (symlink out of the tree)")
                 continue
-            if _protected(target_rel.parts):
+            if _protected(target_rel.parts, Scope((), getattr(allow, "extra", ()))):
                 bad.append(f"{rel} (symlink to a protected path)")
                 continue
             continue  # a new link to ordinary code inside the tree is ordinary work
@@ -419,10 +549,14 @@ def _run(cmd, timeout, cwd, stdin_text=None):
 
 
 def _allow_text(workdir, allow):
-    if not allow:
-        return ""
-    names = ", ".join("/".join(a) for a in allow)
-    return f"- The brief is about code in {names}: you may edit files there, but no Markdown file.\n"
+    text = ""
+    if allow:
+        names = ", ".join("/".join(a) for a in allow)
+        text += f"- The brief is about code in {names}: you may edit files there, but no Markdown file.\n"
+    extra = getattr(allow, "extra", ())
+    if extra:
+        text += "- The project forbids any edit to: " + ", ".join("/".join(e) or "." for e in extra) + ".\n"
+    return text
 
 
 # --- Codex -------------------------------------------------------------------------------------
@@ -446,7 +580,9 @@ def _codex_model(cfg, override):
 def codex(args, cfg):
     pool = "codex"
     workdir = Path(args.dir).resolve()
-    allow = _allowed_prefixes(workdir, getattr(args, "allow", None))  # a bad value is exit 2 on any worker
+    # A bad value is exit 2 on any worker, so it is checked before the quota gate.
+    allow = Scope(_allowed_prefixes(workdir, getattr(args, "allow", None)),
+                  *(_extra_protected(workdir) if args.task == "implement" else ()))
     before = _gate(pool, cfg, "codex")
     model = _codex_model(cfg, args.model)
     effort = args.effort or cfg["models"]["codex_effort"]
@@ -527,10 +663,11 @@ def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
     pool = _pool_for_model(model)
-    workdir, allow = None, ()
+    workdir, allow, tree_before = None, (), None
     if args.task == "implement":
         workdir = Path(args.dir).resolve()
-        allow = _allowed_prefixes(workdir, args.allow)  # a bad value is exit 2 on any worker
+        allow = Scope(_allowed_prefixes(workdir, args.allow), *_extra_protected(workdir))
+        tree_before = _snapshot_tree(workdir, allow)
     before = _gate(pool, cfg, "agy")
     run = _run_dir(pool, args.task)
     out_json, err_txt, report = run / "out.json", run / "err.txt", run / "report.md"
@@ -549,12 +686,15 @@ def agy(args, cfg):
             "permissions": {
                 "allow": [f"read_file({workdir})", f"read_file({brief})", f"write_file({workdir})"],
                 "deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-                + _agy_denies(workdir, allow),
+                + _agy_denies(workdir, allow)
+                # A write through an existing link lands wherever it points, which the walk
+                # after the run does not follow, so every existing link is denied too.
+                + [f"write_file({workdir / rel})" for rel in _risky_links(workdir, tree_before, allow)],
             },
         }
         if len(json.dumps(settings)) > AGY_SETTINGS_MAX:
-            raise Unavailable("the allowed folder holds too many Markdown files or links to deny one by one "
-                              "for Antigravity; use Codex or narrow --allow")
+            raise Unavailable("too many paths to deny one by one for Antigravity (Markdown in the allowed "
+                              "folder, or links that lead out of --dir); use Codex or narrow --allow")
         prompt = (
             f"Read the brief at {brief} and implement it in {workdir} by editing files.\n{LIMITS_TEXT}\n"
             + _allow_text(workdir, allow) +
@@ -588,7 +728,8 @@ def agy(args, cfg):
     # The prompt goes through stdin: argv is capped at 128 KiB per argument on Linux.
     cmd = ["agy", "--model", model, "--mode", mode, "--disable-slash-commands", "--settings",
            json.dumps(settings), "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
-    tree_before = _snapshot_tree(workdir, allow) if workdir is not None else None
+    if workdir is not None and tree_before is None:
+        tree_before = _snapshot_tree(workdir, allow)
     started = time.time()
     code, out, err = _run(cmd, timeout, cwd, stdin_text=prompt)
     out_json.write_text(out, encoding="utf-8")
@@ -614,6 +755,7 @@ def agy(args, cfg):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="delegate", description=__doc__.split("\n\n")[0])
+    p.add_argument("--version", action="version", version="%(prog)s " + plugin_version())
     sub = p.add_subparsers(dest="worker", required=True)
 
     c = sub.add_parser("codex", help="run a job on Codex")
