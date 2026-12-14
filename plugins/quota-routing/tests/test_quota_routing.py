@@ -186,6 +186,48 @@ class ClaudeSnapshot(Isolated):
         self.assertEqual(r["status"], "ok")
         self.assertEqual({w["name"]: w["used"] for w in r["windows"]}, {"5h": 12, "7d": 55})
 
+    def read_weekly_snapshot(self, used, resets_at, now):
+        payload = {"rate_limits": {"seven_day": {"used_percentage": used, "resets_at": resets_at}}}
+        self.assertTrue(sensors.record_claude(json.dumps(payload), now=now))
+        reading = sensors.read_claude(1800, now=now)
+        self.assertEqual(reading["status"], "ok")
+        window, = reading["windows"]
+        return window["used"], window["resets_at"]
+
+    def test_lower_usage_in_the_same_window_keeps_the_higher_value(self):
+        now = int(time.time())
+        reset = now + 3 * DAY
+        self.read_weekly_snapshot(61, reset, now)
+        memory_path = store.state_dir() / "claude-windows.json"
+        remembered = store.read_json(memory_path)
+
+        self.assertEqual(self.read_weekly_snapshot(50, reset, now + 60), (61, reset))
+        self.assertEqual(store.read_json(memory_path), remembered)
+
+    def test_snapshot_from_an_earlier_window_keeps_the_active_later_window(self):
+        now = int(time.time())
+        reset = now + 3 * DAY
+        self.read_weekly_snapshot(20, reset, now)
+
+        self.assertEqual(self.read_weekly_snapshot(80, reset - 7 * DAY, now + 60), (20, reset))
+
+    def test_real_reset_accepts_lower_usage(self):
+        now = int(time.time())
+        reset = now + 60
+        self.read_weekly_snapshot(61, reset, now)
+
+        next_reset = reset + 7 * DAY
+        self.assertEqual(self.read_weekly_snapshot(5, next_reset, reset + 10), (5, next_reset))
+
+    def test_reset_time_jitter_counts_as_the_same_window(self):
+        now = int(time.time())
+        reset = now + 3 * DAY
+        self.read_weekly_snapshot(61, reset, now)
+
+        for jitter in (599, 600):
+            with self.subTest(jitter=jitter):
+                self.assertEqual(self.read_weekly_snapshot(50, reset + jitter, now + 60), (61, reset))
+
     def test_input_without_rate_limits_keeps_the_old_snapshot(self):
         sensors.record_claude(self.statusline(12, 55))
         self.assertFalse(sensors.record_claude('{"model": {}}'))
@@ -214,6 +256,20 @@ class ClaudeSnapshot(Isolated):
         sensors.record_claude(json.dumps(full), now=now)
         with mock.patch.object(store, "write_json", side_effect=OSError("read-only")):
             self.assertEqual(sensors.read_claude(1800, now=now)["status"], "ok")
+
+    def test_a_failed_memory_write_keeps_the_snapshot_values(self):
+        now = int(time.time())
+        reset = now + 3 * DAY
+        self.read_weekly_snapshot(61, reset, now)
+        full = {"rate_limits": {"five_hour": {"used_percentage": 26, "resets_at": now + 3600},
+                                "seven_day": {"used_percentage": 50, "resets_at": reset}}}
+        sensors.record_claude(json.dumps(full), now=now + 60)
+
+        with mock.patch.object(store, "write_json", side_effect=OSError("read-only")) as write:
+            reading = sensors.read_claude(1800, now=now + 60)
+        write.assert_called_once()
+        self.assertEqual(reading["status"], "ok")
+        self.assertEqual({w["name"]: w["used"] for w in reading["windows"]}, {"5h": 26, "7d": 50})
 
     def test_a_partial_snapshot_keeps_the_window_seen_earlier(self):
         now = time.time()
