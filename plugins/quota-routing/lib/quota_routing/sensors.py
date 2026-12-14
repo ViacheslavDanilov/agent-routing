@@ -129,13 +129,31 @@ def read_claude(max_age_s, now=None):
             raise ValueError("snapshot is from the future")
         limits = data["rate_limits"]
         windows = []
+        memory_path = store.state_dir() / "claude-windows.json"
+        memory = store.read_json(memory_path)
+        memory = memory if isinstance(memory, dict) else {}
+        changed = False
         for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
             w = limits.get(key)
             if w is None:
+                # Some statusline payloads carry one window only. A window seen earlier whose
+                # reset is still ahead is still true, so a partial snapshot does not hide it.
+                old = memory.get(name)
+                try:
+                    if old and float(old["resets_at"]) > now:
+                        windows.append(_window(name, float(old["used"]), float(old["resets_at"]), length, now))
+                except (KeyError, TypeError, ValueError):
+                    pass
                 continue
             resets = w.get("resets_at")
             resets = float(resets) if resets is not None else None
             windows.append(_window(name, w["used_percentage"], resets, length, now))
+            if resets is not None:
+                entry = {"used": float(w["used_percentage"]), "resets_at": resets}
+                if memory.get(name) != entry:
+                    memory[name], changed = entry, True
+        if changed:
+            store.write_json(memory_path, memory)
         if not windows:
             raise ValueError("no windows in snapshot")
     except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:

@@ -204,10 +204,10 @@ def _repo_root(workdir):
                              capture_output=True, text=True, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired):
         _say(f"note: git could not place {work}; delegate-protect is read from it")
-        return work, ()
+        return work, None
     lines = out.stdout.splitlines()
     if out.returncode != 0 or not lines or not lines[0].strip():
-        return work, ()
+        return work, None  # git cannot place it: not a repository, or inside .git
     prefix = lines[1].strip() if len(lines) > 1 else ""
     return Path(lines[0].strip()).resolve(), tuple(Path(prefix).parts)
 
@@ -220,9 +220,14 @@ def _extra_protected(workdir):
     error. An entry outside --dir comes back as an absolute path in outside."""
     work = Path(workdir).resolve()
     repo, prefix = _repo_root(work)
-    # git gives no prefix inside .git or outside a repository, so the folder's own name counts too.
-    if any(p.casefold() in PROTECTED_FOLDED for p in prefix) or work.name.casefold() in PROTECTED_FOLDED \
-            or any(p.casefold() == ".git" for p in work.parts):
+    # Inside a repository git's prefix says where --dir sits (a worktree under .claude/worktrees/
+    # is its own top level, so it passes). When git cannot place it, every part of the path
+    # counts, and the folder is refused when any of them is protected.
+    placed_bad = prefix is not None and (any(p.casefold() in PROTECTED_FOLDED for p in prefix)
+                                         or work.name.casefold() in PROTECTED_FOLDED)
+    unplaced_bad = prefix is None and any(p.casefold() in PROTECTED_FOLDED for p in work.parts)
+    prefix = prefix or ()
+    if placed_bad or unplaced_bad or any(p.casefold() == ".git" for p in work.parts):
         raise SystemExit(f"delegate: --dir {work} lies inside a protected folder; give the repository or a "
                          "code folder outside .git, .claude, .agents and the like")
     found = []

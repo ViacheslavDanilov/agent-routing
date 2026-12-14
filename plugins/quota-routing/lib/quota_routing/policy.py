@@ -253,3 +253,34 @@ def summary_line(pool, state, reasons, reading):
     if why:
         text += f": {why}"
     return text
+
+
+def run_costs(records, keep=20):
+    """{(pool, task): median 5h-window points one run used}, from the last `keep` successful runs
+    of each kind in the ledger. Runs that overlap make each look dearer, so it is an upper guide."""
+    by_kind = {}
+    for rec in records:
+        if not isinstance(rec, dict) or not rec.get("ok"):
+            continue
+        before, after = rec.get("before") or {}, rec.get("after") or {}
+        try:
+            used = float(after["5h"]) - float(before["5h"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if used < 0:  # the window reset during the run
+            continue
+        by_kind.setdefault((rec.get("pool"), rec.get("task")), []).append(used)
+    out = {}
+    for kind, values in by_kind.items():
+        values = sorted(values[-keep:])
+        mid = len(values) // 2
+        out[kind] = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+    return out
+
+
+def cost_line(costs):
+    if not costs:
+        return None
+    parts = [f"{pool} {task} ~{value:.0f}%" for (pool, task), value in sorted(costs.items()) if pool and task]
+    return "Typical 5h-window cost of one run (ledger median): " + ", ".join(parts) if parts else None
+

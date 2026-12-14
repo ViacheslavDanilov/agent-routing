@@ -208,6 +208,22 @@ class ClaudeSnapshot(Isolated):
 # --- states ------------------------------------------------------------------------------------
 
 
+    def test_a_partial_snapshot_keeps_the_window_seen_earlier(self):
+        now = time.time()
+        full = {"rate_limits": {"five_hour": {"used_percentage": 26, "resets_at": now + 3600},
+                                "seven_day": {"used_percentage": 56, "resets_at": now + 86400}}}
+        self.assertTrue(sensors.record_claude(json.dumps(full), now=now))
+        names = [w["name"] for w in sensors.read_claude(1800, now=now)["windows"]]
+        self.assertEqual(names, ["5h", "7d"])
+        partial = {"rate_limits": {"seven_day": {"used_percentage": 57, "resets_at": now + 86400}}}
+        self.assertTrue(sensors.record_claude(json.dumps(partial), now=now + 60))
+        windows = {w["name"]: w for w in sensors.read_claude(1800, now=now + 60)["windows"]}
+        self.assertEqual(windows["5h"]["used"], 26)
+        self.assertEqual(windows["7d"]["used"], 57)
+        # Once the remembered window has reset, it is no longer reported.
+        windows = {w["name"] for w in sensors.read_claude(10 ** 6, now=now + 7200)["windows"]}
+        self.assertNotIn("5h", windows)
+
 class States(Isolated):
     def state(self, pool, windows, **kw):
         return policy.pool_state(self.reading(pool, windows, **kw), self.cfg, {})[0]
@@ -386,6 +402,21 @@ class Routes(Isolated):
 
 
 # --- the hook ----------------------------------------------------------------------------------
+
+
+class Costs(unittest.TestCase):
+    def test_median_cost_per_kind_skips_failures_and_resets(self):
+        recs = [
+            {"ok": True, "pool": "codex", "task": "review", "before": {"5h": 10}, "after": {"5h": 16}},
+            {"ok": True, "pool": "codex", "task": "review", "before": {"5h": 16}, "after": {"5h": 20}},
+            {"ok": True, "pool": "codex", "task": "review", "before": {"5h": 20}, "after": {"5h": 29}},
+            {"ok": False, "pool": "codex", "task": "review", "before": {"5h": 0}, "after": {"5h": 90}},
+            {"ok": True, "pool": "codex", "task": "implement", "before": {"5h": 80}, "after": {"5h": 2}},
+            {"ok": True, "pool": "agy-gemini", "task": "review", "before": {"7d": 1}, "after": {"7d": 2}},
+        ]
+        self.assertEqual(policy.run_costs(recs), {("codex", "review"): 6.0})
+        self.assertIn("codex review ~6%", policy.cost_line(policy.run_costs(recs)))
+        self.assertIsNone(policy.cost_line({}))
 
 
 class Hook(Isolated):
@@ -741,11 +772,20 @@ class Delegate(Isolated):
         (self.repo / ".claude").mkdir()
         plain = self.dir / "plain" / ".claude"
         plain.mkdir(parents=True)
-        for d in (self.repo / ".claude", self.repo / ".git", self.repo / ".git" / "hooks", plain):
+        (plain / "skills").mkdir()
+        for d in (self.repo / ".claude", self.repo / ".git", self.repo / ".git" / "hooks", plain, plain / "skills"):
             with self.subTest(d=d):
                 d.mkdir(exist_ok=True)
                 code, _, err = self.run_delegate("codex", "implement", str(self.brief), "--dir", str(d))
                 self.assertEqual(code, 2, err)
+
+    def test_a_worktree_under_claude_worktrees_is_allowed(self):
+        self.git_repo()
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit",
+                        "-q", "--allow-empty", "-m", "init"], check=True)
+        wt = self.repo / ".claude" / "worktrees" / "task"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-q", str(wt)], check=True)
+        self.assertEqual(delegate._extra_protected(wt), ((), ()))
 
     def test_repo_root_ignores_git_environment(self):
         self.git_repo()
