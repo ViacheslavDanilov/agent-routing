@@ -61,7 +61,7 @@
     <div class="diagram-container">
       <svg viewBox="0 0 960 760" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="quota-delegate-title quota-delegate-desc">
         <title id="quota-delegate-title">What one delegate run does</title>
-        <desc id="quota-delegate-desc">A delegate run exits 2 on bad arguments and 3 when the pool is at its limit or its CLI is missing; otherwise it runs Codex or Antigravity headless. A change to a protected path, or a run without its result, ends in exit 3, parking the pool if it hit its limit; the session keeps or discards leftover edits and takes the next option. A good run exits 0 with the report path.</desc>
+        <desc id="quota-delegate-desc">A delegate run exits 2 on a usage error and 3 when its pool is blocked (at its limit, disabled or signed out) or its CLI is missing; otherwise it runs Codex or Antigravity headless. A change to a protected path ends in exit 3 and must be discarded; a run without its result ends in exit 3 and parks the pool if it hit its limit. The session checks any other leftover edits and takes the next option. A good run exits 0 with the report path.</desc>
         <defs>
           <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
             <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
@@ -102,12 +102,12 @@
         <!-- Start -->
         <rect x="160" y="40" width="240" height="48" rx="20" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
         <text x="280" y="62" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">delegate codex | agy &lt;task&gt;</text>
-        <text x="280" y="77" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">bad arguments → exit 2</text>
+        <text x="280" y="77" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">a usage error exits 2</text>
 
         <!-- D1: quota gate -->
         <polygon points="280,120 400,168 280,216 160,168" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-        <text x="280" y="165" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Pool at its limit,</text>
-        <text x="280" y="180" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">or CLI missing?</text>
+        <text x="280" y="165" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Pool blocked, or</text>
+        <text x="280" y="180" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">its CLI missing?</text>
 
         <!-- Run -->
         <rect x="160" y="248" width="240" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
@@ -132,8 +132,8 @@
         <!-- Exit 3 -->
         <rect x="720" y="120" width="200" height="448" rx="20" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
         <text x="820" y="336" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Exit 3</text>
-        <text x="820" y="352" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">keep or discard leftover</text>
-        <text x="820" y="364" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">edits, then the next option</text>
+        <text x="820" y="352" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">discard guarded edits,</text>
+        <text x="820" y="364" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">check others, next option</text>
 
         <!-- Exit 0 (focal) -->
         <rect x="160" y="600" width="240" height="56" rx="20" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
