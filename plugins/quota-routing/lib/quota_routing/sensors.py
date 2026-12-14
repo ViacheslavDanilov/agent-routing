@@ -162,6 +162,8 @@ def _claude_windows(limits, observed, max_age_s, now):
                         continue
                     if observed < prev_at and not (same_window or reset_delta > 0):
                         continue
+                    if resets is None and same_window:
+                        resets = prev_reset  # no reset given: keep the one the live window has
                 if not (0 <= used <= 100.5 and (resets is None or isfinite(resets)) and isfinite(observed)):
                     continue
                 entry = {"used": used, "resets_at": resets, "at": observed}

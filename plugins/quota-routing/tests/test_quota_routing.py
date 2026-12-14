@@ -352,6 +352,18 @@ class ClaudeSnapshot(Isolated):
         self.assertEqual(reading["status"], "ok")
         self.assertEqual({w["name"]: w["used"] for w in reading["windows"]}, {"5h": 26, "7d": 61})
 
+    def test_a_higher_value_without_a_reset_keeps_the_remembered_reset(self):
+        now = int(time.time())
+        reset = now + 3 * DAY
+        self.read_weekly_snapshot(61, reset, now)
+        nulled = {"rate_limits": {"seven_day": {"used_percentage": 65, "resets_at": None}}}
+        sensors.record_claude(json.dumps(nulled), now=now + 30)
+        sensors.read_claude(1800, now=now + 30)
+        self.read_weekly_snapshot(50, reset, now + 60)
+        reading = sensors.read_claude(1800, now=now + 60)
+        week = {w["name"]: w for w in reading["windows"]}["7d"]
+        self.assertEqual((week["used"], week["resets_at"]), (65, reset))
+
     def test_a_partial_snapshot_keeps_the_window_seen_earlier(self):
         now = time.time()
         full = {"rate_limits": {"five_hour": {"used_percentage": 26, "resets_at": now + 3600},
@@ -364,16 +376,17 @@ class ClaudeSnapshot(Isolated):
         windows = {w["name"]: w for w in sensors.read_claude(1800, now=now + 60)["windows"]}
         self.assertEqual(windows["5h"]["used"], 26)
         self.assertEqual(windows["7d"]["used"], 57)
-        # A fresh window with no reset replaces its memory, so an older value never comes back.
+        # A higher value with no reset updates the live window and keeps its reset, so the older
+        # value never comes back.
         nulled = {"rate_limits": {"five_hour": {"used_percentage": 70, "resets_at": None},
                                   "seven_day": {"used_percentage": 57, "resets_at": now + 86400}}}
         sensors.record_claude(json.dumps(nulled), now=now + 90)
         sensors.read_claude(1800, now=now + 90)
         sensors.record_claude(json.dumps(partial), now=now + 100)
         windows = {w["name"]: w for w in sensors.read_claude(1800, now=now + 100)["windows"]}
-        self.assertNotIn("5h", windows)
+        self.assertEqual((windows["5h"]["used"], windows["5h"]["resets_at"]), (70, now + 3600))
         # Memory older than max_age is not used.
-        windows = {w["name"] for w in sensors.read_claude(30, now=now + 60)["windows"]}
+        windows = {w["name"] for w in sensors.read_claude(30, now=now + 140)["windows"]}
         self.assertNotIn("5h", windows)
         # Once the remembered window has reset, it is no longer reported.
         windows = {w["name"] for w in sensors.read_claude(10 ** 6, now=now + 7200)["windows"]}
