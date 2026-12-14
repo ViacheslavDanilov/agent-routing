@@ -109,7 +109,7 @@ Every `delegate` run appends the quota before and after to `~/.cache/agent-quota
 ## State on disk
 
 `~/.cache/agent-quota/` (or `$XDG_CACHE_HOME/agent-quota`, or `$AGENT_QUOTA_HOME`):
-`claude.json`, `readings.json`, `marks.json` (pools parked until reset after a failed run),
+`claude.json`, `claude-windows.json` (each Claude window last seen), `readings.json`, `marks.json` (pools parked until reset after a failed run),
 `ledger.jsonl`, `sessions/` (what the hook last told each session), `runs/` (reports, kept 7
 days), `errors.jsonl` (hook errors; the hook itself never fails a prompt).
 

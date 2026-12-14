@@ -194,22 +194,23 @@ def _fold(part):
 
 
 def _repo_root(workdir):
-    """(repository root, --dir's parts below it), both in their on-disk spelling, found by git
-    with every GIT_* variable removed so a hook's environment cannot point it elsewhere. Outside a
-    repository (or when git fails) the root is --dir itself."""
+    """(repository root, --dir's parts below it, whether the root is a linked worktree), in their
+    on-disk spelling, found by git with every GIT_* variable removed so a hook's environment
+    cannot point it elsewhere. Outside a repository (or when git fails) it is (--dir, None, False)."""
     work = Path(workdir).resolve()
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        out = subprocess.run(["git", "-C", str(work), "rev-parse", "--show-toplevel", "--show-prefix"],
+        out = subprocess.run(["git", "-C", str(work), "rev-parse", "--show-toplevel", "--show-prefix",
+                              "--git-dir", "--git-common-dir"],
                              capture_output=True, text=True, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired):
         _say(f"note: git could not place {work}; delegate-protect is read from it")
-        return work, ()
+        return work, None, False
     lines = out.stdout.splitlines()
-    if out.returncode != 0 or not lines or not lines[0].strip():
-        return work, ()
-    prefix = lines[1].strip() if len(lines) > 1 else ""
-    return Path(lines[0].strip()).resolve(), tuple(Path(prefix).parts)
+    if out.returncode != 0 or len(lines) < 4 or not lines[0].strip():
+        return work, None, False  # git cannot place it: not a repository, or inside .git
+    git_dir, common = (work / lines[2].strip()).resolve(), (work / lines[3].strip()).resolve()
+    return Path(lines[0].strip()).resolve(), tuple(Path(lines[1].strip()).parts), git_dir != common
 
 
 def _extra_protected(workdir):
@@ -219,12 +220,27 @@ def _extra_protected(workdir):
     or not a file, or an entry that is empty, `.`, or leads outside the repository, is a usage
     error. An entry outside --dir comes back as an absolute path in outside."""
     work = Path(workdir).resolve()
-    repo, prefix = _repo_root(work)
-    # git gives no prefix inside .git or outside a repository, so the folder's own name counts too.
-    if any(p.casefold() in PROTECTED_FOLDED for p in prefix) or work.name.casefold() in PROTECTED_FOLDED \
-            or any(p.casefold() == ".git" for p in work.parts):
+    repo, prefix, linked = _repo_root(work)
+    # Inside a repository git's prefix says where --dir sits (a worktree under .claude/worktrees/
+    # is its own top level, so it passes). When git cannot place it, every part of the path
+    # counts, and the folder is refused when any of them is protected.
+    # A repository whose own root sits inside a protected folder (~/.claude kept in git, a clone
+    # under .agents/) counts as inside it, unless it is a linked worktree such as Claude Code's
+    # .claude/worktrees/<name> or Codex's ~/.codex/worktrees/.
+    folded = lambda parts: any(p.casefold() in PROTECTED_FOLDED for p in parts)  # noqa: E731
+    if any(p.casefold() == ".git" for p in work.parts):
+        raise SystemExit(f"delegate: --dir {work} lies inside .git; give the working tree")
+    if prefix is None:
+        if folded(work.parts):
+            raise SystemExit(f"delegate: git could not place --dir {work} in a repository, and its path holds a "
+                             "protected folder name; run it from the repository or fix git (`git -C <dir> status`)")
+    elif folded(prefix) or work.name.casefold() in PROTECTED_FOLDED:
         raise SystemExit(f"delegate: --dir {work} lies inside a protected folder; give the repository or a "
-                         "code folder outside .git, .claude, .agents and the like")
+                         "code folder outside .claude, .agents and the like")
+    elif not linked and folded(repo.parts):
+        raise SystemExit(f"delegate: the repository at {repo} sits inside a protected folder; use a linked "
+                         "worktree (git worktree add) or a clone outside it")
+    prefix = prefix or ()
     found = []
     for name in PROTECT_FILES:
         f = repo / name

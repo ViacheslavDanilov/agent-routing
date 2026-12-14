@@ -117,6 +117,54 @@ def claude_snapshot_path():
     return store.state_dir() / "claude.json"
 
 
+def _claude_windows(limits, observed, max_age_s, now):
+    """The snapshot's windows. Some statusline payloads carry one window only, so each window seen
+    is remembered (with when it was seen), and a missing one is filled from memory while its reset
+    is ahead and the memory is no older than max_age_s. Memory is optional: a failure to read or
+    write it never costs the reading."""
+    windows, remembered = [], {}
+    try:
+        with store.locked("claude-windows"):
+            memory_path = store.state_dir() / "claude-windows.json"
+            memory = store.read_json(memory_path)
+            memory = memory if isinstance(memory, dict) else {}
+            changed = False
+            for key, name, _length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
+                w = limits.get(key)
+                if w is None:
+                    remembered[name] = memory.get(name)
+                    continue
+                resets = w.get("resets_at")
+                entry = {"used": float(w["used_percentage"]),
+                         "resets_at": float(resets) if resets is not None else None, "at": observed}
+                prev = memory.get(name) if isinstance(memory.get(name), dict) else {}
+                # A reader holding an older snapshot never overwrites a newer entry.
+                if memory.get(name) != entry and observed >= float(prev.get("at") or 0):
+                    memory[name], changed = entry, True
+            if changed:
+                try:
+                    store.write_json(memory_path, memory)
+                except OSError:
+                    pass  # the memory is optional; what was read still fills the gaps
+    except (OSError, TypeError, ValueError):
+        remembered = {}
+    for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
+        w = limits.get(key)
+        if w is not None:
+            resets = w.get("resets_at")
+            windows.append(_window(name, w["used_percentage"], float(resets) if resets is not None else None,
+                                   length, now))
+            continue
+        old = remembered.get(name)
+        try:
+            if old and old.get("resets_at") is not None and float(old["resets_at"]) > now \
+                    and now - float(old["at"]) <= max_age_s:
+                windows.append(_window(name, float(old["used"]), float(old["resets_at"]), length, now))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass
+    return windows
+
+
 def read_claude(max_age_s, now=None):
     now = time.time() if now is None else now
     path = claude_snapshot_path()
@@ -128,14 +176,7 @@ def read_claude(max_age_s, now=None):
         if observed > now + 60:
             raise ValueError("snapshot is from the future")
         limits = data["rate_limits"]
-        windows = []
-        for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):
-            w = limits.get(key)
-            if w is None:
-                continue
-            resets = w.get("resets_at")
-            resets = float(resets) if resets is not None else None
-            windows.append(_window(name, w["used_percentage"], resets, length, now))
+        windows = _claude_windows(limits, observed, max_age_s, now)
         if not windows:
             raise ValueError("no windows in snapshot")
     except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
