@@ -73,12 +73,17 @@ delegate codex plan BRIEF.md                                    # read-only plan
 delegate codex review --base main                               # read-only bug hunt on the branch
 delegate codex review --base <reviewed-sha>                     # delta: only the commits since then
 delegate agy implement BRIEF.md [--model gemini-4-neon-high]    # edits --dir only, no shell
+delegate agy review BRIEF.md --base main [--dir "$WT"]          # the branch's diff inlined, no tools
 delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined, no tools at all
 ```
 
 - It prints the report path on stdout and the quota the run used on stderr. Read the report.
-- Antigravity has no shell: give it the diff and the brief as files (`git diff main... >
-"$SCRATCH/diff.patch"`), and never ask it to run a check.
+- Antigravity has no shell: `--base` inlines the diff of `--dir` against its merge base with
+  that ref (committed and uncommitted changes to tracked files; untracked files are not in it),
+  or give it the diff as a file. Add the brief and any file it should read whole. Never ask it
+  to run a check. Version 0.3.2 or later has `--base`.
+- An implementation that changes no file exits 3 ("changed no file"): read its report; if the
+  brief was already met, take it as done, otherwise use the next option. Only inside git.
 - Antigravity refuses a command, and a write to a protected path (`.git`, `.claude`, `.agents`,
   `.github`, `AGENTS.md`, `.env` and similar), without ending the run; `delegate` warns, and
   the diff and the report show what was skipped. A read or write outside the allowed folders
@@ -92,7 +97,9 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
   comments. Use it for files that encode a rule rather than code, such as a renderer that holds a
   design system. It applies to any `--dir` in that repository (a submodule reads its own list),
   and a `--dir` inside a protected folder is refused. Workers are told, Antigravity is denied them, and a
-  run that changes one fails (exit 3) after the check; Codex is not stopped earlier. A bad line
+  run that changes one fails (exit 3) after the check. Codex is not stopped earlier: it can
+  delete or rewrite a listed file before the check, and git cannot restore one it ignores
+  (fonts, photos). Where the list holds ignored files, implement on Antigravity or in the session. A bad line
   is exit 2 with `file:line`. Version 0.3.0 or later reads it: check `delegate --version`.
 - Code that lives in a skill (such as `.agents/skills/<name>/scripts/`) is protected too. When
   the brief is about such code, pass that folder with `--allow .agents/skills/<name>/scripts`
