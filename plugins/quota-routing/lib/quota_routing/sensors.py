@@ -160,10 +160,14 @@ def _claude_windows(limits, observed, max_age_s, now):
                     if earlier_window or (same_window and prev_used > used):
                         replacements[name] = _window(name, prev_used, prev_reset, length, now)
                         continue
-                    if observed < prev_at and not (same_window or reset_delta > 0):
+                    later_window = reset_delta > CLAUDE_RESET_TOLERANCE
+                    # An older reading is stored only when it is strictly fresher.
+                    if observed < prev_at and not (later_window or (same_window and used > prev_used)):
                         continue
-                    if resets is None and same_window:
-                        resets = prev_reset  # no reset given: keep the one the live window has
+                    if same_window and (resets is None or resets <= now):
+                        resets = prev_reset  # no usable reset given: keep the live window's
+                        if 0 <= used <= 100.5:
+                            replacements[name] = _window(name, used, resets, length, now)
                 if not (0 <= used <= 100.5 and (resets is None or isfinite(resets)) and isfinite(observed)):
                     continue
                 entry = {"used": used, "resets_at": resets, "at": observed}

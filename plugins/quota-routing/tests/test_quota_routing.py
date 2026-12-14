@@ -288,14 +288,14 @@ class ClaudeSnapshot(Isolated):
         now = 10000
         reset = now + 3 * DAY
         memory_path = store.state_dir() / "claude-windows.json"
-        for used, next_reset in ((5, reset + 7 * DAY), (70, reset + 600), (61, reset - 600)):
+        for used, next_reset in ((5, reset + 7 * DAY), (70, reset + 600), (65, reset - 600)):
             with self.subTest(used=used, next_reset=next_reset):
                 store.write_json(memory_path, {"7d": {"used": 61, "resets_at": reset, "at": now}})
                 self.assertEqual(self.read_weekly_snapshot(used, next_reset, now - 60), (used, next_reset))
                 self.assertEqual(store.read_json(memory_path),
                                  {"7d": {"used": used, "resets_at": next_reset, "at": now - 60}})
 
-        self.read_weekly_snapshot(61, reset, now)
+        store.write_json(memory_path, {"7d": {"used": 61, "resets_at": reset, "at": now}})
         remembered = store.read_json(memory_path)
         self.assertEqual(self.read_weekly_snapshot(50, reset, now - 60), (61, reset))
         self.assertEqual(store.read_json(memory_path), remembered)
@@ -363,6 +363,23 @@ class ClaudeSnapshot(Isolated):
         reading = sensors.read_claude(1800, now=now + 60)
         week = {w["name"]: w for w in reading["windows"]}["7d"]
         self.assertEqual((week["used"], week["resets_at"]), (65, reset))
+
+    def test_an_older_equal_reading_does_not_age_the_memory(self):
+        now = 10000
+        reset = now + 3 * DAY
+        memory_path = store.state_dir() / "claude-windows.json"
+        store.write_json(memory_path, {"7d": {"used": 61, "resets_at": reset, "at": now}})
+        self.read_weekly_snapshot(61, reset, now - 600)
+        self.assertEqual(store.read_json(memory_path)["7d"]["at"], now)
+
+    def test_a_jittered_past_reset_does_not_roll_a_live_window_over(self):
+        now = 10000
+        memory_path = store.state_dir() / "claude-windows.json"
+        store.write_json(memory_path, {"5h": {"used": 80, "resets_at": now + 200, "at": now - 10}})
+        payload = {"rate_limits": {"five_hour": {"used_percentage": 85, "resets_at": now - 10}}}
+        sensors.record_claude(json.dumps(payload), now=now)
+        window, = sensors.read_claude(1800, now=now)["windows"]
+        self.assertEqual((window["used"], window["resets_at"]), (85, now + 200))
 
     def test_a_partial_snapshot_keeps_the_window_seen_earlier(self):
         now = time.time()
