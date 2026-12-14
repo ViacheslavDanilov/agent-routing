@@ -639,6 +639,7 @@ class Delegate(Isolated):
             self.assertEqual(code, 3, worker)
             self.assertEqual(out, "")
             self.assertIn("changed no file", err)
+            self.assertNotIn("dirty.txt", err)  # the owner's own change is not blamed on the run
         self.assertEqual(store.active_marks(), {})
         os.environ["AGENT_QUOTA_FAKE_TOUCH"] = "fake_change.txt"
         code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
@@ -658,7 +659,17 @@ class Delegate(Isolated):
         self.assertEqual(code, 0, err)
         self.assertIn("-    return a + b", prompt.read_text())
         self.assertIn("+    return a - b", prompt.read_text())
+        # --dir scopes the diff to that folder.
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub" / "x.txt").write_text("x\n")
+        subprocess.run(git + ["add", "sub"], check=True)
+        code, _, err = self.run_delegate("agy", "review", "--base", "base", "--dir", str(self.repo / "sub"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("x.txt", prompt.read_text())
+        self.assertNotIn("calc.py", prompt.read_text())
         # Bad input is exit 2 and starts nothing.
+        self.assertEqual(self.run_delegate("agy", "review", "--base=--output=x", "--dir", str(self.repo))[0], 2)
+        self.assertEqual(self.run_delegate("agy", "review", str(self.brief), "--base=", "--dir", str(self.repo))[0], 2)
         self.trace.unlink(missing_ok=True)
         self.assertEqual(self.run_delegate("agy", "review", "--base", "nope", "--dir", str(self.repo))[0], 2)
         self.assertEqual(self.run_delegate("agy", "review")[0], 2)

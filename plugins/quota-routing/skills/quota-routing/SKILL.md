@@ -78,12 +78,13 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 ```
 
 - It prints the report path on stdout and the quota the run used on stderr. Read the report.
-- Antigravity has no shell: `--base` inlines the diff of `--dir` against its merge base with
+- Antigravity has no shell: `--base` inlines the diff of `--dir` (that folder only) against its merge base with
   that ref (committed and uncommitted changes to tracked files; untracked files are not in it),
   or give it the diff as a file. Add the brief and any file it should read whole. Never ask it
   to run a check. Version 0.3.2 or later has `--base`.
 - An implementation that changes no file exits 3 ("changed no file"): read its report; if the
-  brief was already met, take it as done, otherwise use the next option. Only inside git.
+  brief was already met, take it as done, otherwise use the next option. Only inside git, and
+  git's view: a change only to ignored files or inside a nested repository counts as none.
 - Antigravity refuses a command, and a write to a protected path (`.git`, `.claude`, `.agents`,
   `.github`, `AGENTS.md`, `.env` and similar), without ending the run; `delegate` warns, and
   the diff and the report show what was skipped. A read or write outside the allowed folders

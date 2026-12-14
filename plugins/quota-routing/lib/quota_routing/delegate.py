@@ -14,6 +14,7 @@ here commits, pushes or installs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -125,8 +126,10 @@ def _mark_after_failure(pool, cfg, error_text):
 
 
 def _work_signature(workdir):
-    """What git sees as changed under --dir (modified, deleted and untracked files, each with its
-    size and mtime), to tell whether an implement run changed anything. None outside git."""
+    """What git sees as changed under --dir (modified, deleted and untracked files, each with a
+    hash of its content), to tell whether an implement run changed anything. Ignored files and
+    nested repositories are not in it. None outside git, or when git cannot list (the check is
+    then skipped)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         out = subprocess.run(["git", "-C", str(workdir), "ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"],
@@ -136,12 +139,24 @@ def _work_signature(workdir):
     if out.returncode != 0:
         return None
     sig = set()
+    state = store.state_dir().resolve()
     for rel in out.stdout.decode("utf-8", "surrogateescape").split("\0"):
         if not rel:
             continue
+        full = Path(workdir) / rel
+        try:  # delegate's own reports and logs are not the worker's work
+            if full.resolve() == state or state in full.resolve().parents:
+                continue
+        except (OSError, RuntimeError):
+            pass
         try:
-            st = os.lstat(Path(workdir) / rel)
-            sig.add((rel, st.st_size, st.st_mtime_ns))
+            if full.is_symlink():
+                sig.add((rel, "link", os.readlink(full)))
+            elif full.is_file() and full.stat().st_size <= MAX_HASH_BYTES:
+                sig.add((rel, full.stat().st_mode & 0o7777, hashlib.sha256(full.read_bytes()).hexdigest()))
+            else:
+                st = full.lstat()
+                sig.add((rel, st.st_size, st.st_mtime_ns))
         except OSError:
             sig.add((rel, None, None))
     return frozenset(sig)
@@ -151,9 +166,11 @@ def _require_a_change(pool, task, model, cfg, before, started, run, workdir, sig
     """An implement run that left the tree as it found it produced nothing: exit 3, unparked."""
     if sig_before is None or _work_signature(workdir) != sig_before:
         return
+    # No workdir: _failed would list files that were dirty before the run as the run's changes.
     _failed(pool, task, model, cfg, before, started,
-            "the run changed no file (read its report: if the brief was already met, take it as done; "
-            "otherwise use the next option)", "", run, workdir, extra)
+            "the run changed no file git tracks or would track (read its report: if the brief was already "
+            "met, or the change is only in ignored files, take it from there; otherwise use the next "
+            "option)", "", run, None, extra)
 
 
 def _dirty(workdir):
@@ -713,6 +730,8 @@ def _agy_result(path):
 def _diff_against(workdir, base):
     """The working tree of --dir against its merge base with BASE: committed and uncommitted
     changes to tracked files, as `codex review --base` sees them. Untracked files are not in it."""
+    if not base or base.startswith("-"):
+        raise SystemExit(f"delegate: --base {base!r} is not a ref")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     git = ["git", "-C", str(Path(workdir).resolve())]
     try:
@@ -720,27 +739,52 @@ def _diff_against(workdir, base):
                             timeout=60, env=env)
         if mb.returncode != 0:
             raise SystemExit(f"delegate: git found no merge base with {base} in {workdir}: {mb.stderr.strip()}")
-        diff = subprocess.run(git + ["diff", "--no-color", "--no-ext-diff", mb.stdout.strip()],
-                              capture_output=True, text=True, errors="replace", timeout=120, env=env)
+        # Only --dir, paths relative to it; bytes, so CRLF changes survive.
+        diff = subprocess.run(git + ["diff", "--no-color", "--no-ext-diff", "--relative", mb.stdout.strip(),
+                                     "--", "."], capture_output=True, timeout=120, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SystemExit(f"delegate: git could not build the diff: {exc}") from exc
     if diff.returncode != 0:
-        raise SystemExit(f"delegate: git diff failed: {diff.stderr.strip()}")
-    if not diff.stdout.strip():
-        raise SystemExit(f"delegate: no change against {base} in {workdir}")
-    return diff.stdout
+        raise SystemExit(f"delegate: git diff failed: {diff.stderr.decode('utf-8', 'replace').strip()}")
+    text = diff.stdout.decode("utf-8", "replace")
+    if not text.strip():
+        raise SystemExit(f"delegate: no change against {base} in {workdir} (untracked files are not diffed)")
+    return text
+
+
+def _review_prompt(args):
+    """The whole review prompt, built before the quota gate so bad input is exit 2."""
+    parts = [
+        "You review one change. Everything you need is below. Do not call any tool, do not read "
+        "or write files, do not run commands and do not use skills: answer from the text alone.\n\n"
+        "Report only real problems, most severe first: bugs, security holes, data loss, a "
+        "mismatch with the brief. For each: the file and line, what goes wrong, and the input "
+        "that triggers it. No style remarks. If you find nothing, say so in one line."
+    ]
+    if not args.files and args.base is None:
+        raise SystemExit("delegate: give the files to review, --base REF, or both")
+    if args.focus:
+        parts.append(f"Focus: {args.focus}")
+    if args.base is not None:
+        parts.append(f"===== the change: git diff {args.base}... in {args.dir} =====\n\n"
+                     + _diff_against(args.dir, args.base))
+    for f in args.files:
+        p = Path(f)
+        if not p.is_file():
+            raise SystemExit(f"delegate: no file {f}")
+        parts.append(f"===== {f} =====\n\n{p.read_text(encoding='utf-8', errors='replace')}")
+    prompt = "\n\n".join(parts)
+    if len(prompt.encode("utf-8")) > 1_000_000:
+        raise SystemExit("delegate: the review is too large to inline (over 1 MB); narrow --dir or split it")
+    return prompt
 
 
 def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
     pool = _pool_for_model(model)
-    workdir, allow, tree_before, diff_text = None, (), None, None
-    if args.task == "review":  # bad input is exit 2, before the quota gate
-        if not args.files and not args.base:
-            raise SystemExit("delegate: give the files to review, --base REF, or both")
-        if args.base:
-            diff_text = _diff_against(args.dir, args.base)
+    workdir, allow, tree_before = None, (), None
+    review_prompt = _review_prompt(args) if args.task == "review" else None
     if args.task == "implement":
         workdir = Path(args.dir).resolve()
         allow = Scope(_allowed_prefixes(workdir, args.allow), *_extra_protected(workdir))
@@ -781,27 +825,8 @@ def agy(args, cfg):
             "When done, reply with the files you changed and anything you could not do."
         )
         mode, cwd, timeout = "accept-edits", str(workdir), 2400
-    else:  # review: everything inlined, no tool at all
-        parts = [
-            "You review one change. Everything you need is below. Do not call any tool, do not read "
-            "or write files, do not run commands and do not use skills: answer from the text alone.\n\n"
-            "Report only real problems, most severe first: bugs, security holes, data loss, a "
-            "mismatch with the brief. For each: the file and line, what goes wrong, and the input "
-            "that triggers it. No style remarks. If you find nothing, say so in one line."
-        ]
-        if args.focus:
-            parts.append(f"Focus: {args.focus}")
-        if args.base:
-            parts.append(f"===== the change: git diff {args.base}... in {args.dir} =====\n\n"
-                         + diff_text)
-        for f in args.files:
-            p = Path(f)
-            if not p.is_file():
-                raise SystemExit(f"delegate: no file {f}")
-            parts.append(f"===== {f} =====\n\n{p.read_text(encoding='utf-8', errors='replace')}")
-        prompt = "\n\n".join(parts)
-        if len(prompt) > 1_000_000:
-            raise SystemExit("delegate: the files are too large to inline (over 1 MB)")
+    else:  # review: everything inlined, no tool at all; the prompt was built before the gate
+        prompt = review_prompt
         settings = {"toolPermission": "strict", "permissions": {"deny": ["command(*)"]}}
         mode, cwd, timeout = "plan", str(run), 900  # an empty folder: nothing to find
 
