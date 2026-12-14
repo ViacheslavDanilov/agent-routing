@@ -154,7 +154,7 @@ def _claude_windows(limits, observed, max_age_s, now):
                 try:
                     store.write_json(memory_path, memory)
                 except OSError:
-                    replacements.clear()  # what was read still fills the gaps
+                    pass  # memory is optional; what was read still applies
     except (KeyError, OSError, TypeError, ValueError):
         remembered, replacements = {}, {}
     for key, name, length in (("five_hour", "5h", FIVE_HOURS), ("seven_day", "7d", SEVEN_DAYS)):

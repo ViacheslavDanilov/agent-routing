@@ -257,7 +257,7 @@ class ClaudeSnapshot(Isolated):
         with mock.patch.object(store, "write_json", side_effect=OSError("read-only")):
             self.assertEqual(sensors.read_claude(1800, now=now)["status"], "ok")
 
-    def test_a_failed_memory_write_keeps_the_snapshot_values(self):
+    def test_a_failed_memory_write_still_rejects_a_stale_value(self):
         now = int(time.time())
         reset = now + 3 * DAY
         self.read_weekly_snapshot(61, reset, now)
@@ -269,7 +269,7 @@ class ClaudeSnapshot(Isolated):
             reading = sensors.read_claude(1800, now=now + 60)
         write.assert_called_once()
         self.assertEqual(reading["status"], "ok")
-        self.assertEqual({w["name"]: w["used"] for w in reading["windows"]}, {"5h": 26, "7d": 50})
+        self.assertEqual({w["name"]: w["used"] for w in reading["windows"]}, {"5h": 26, "7d": 61})
 
     def test_a_partial_snapshot_keeps_the_window_seen_earlier(self):
         now = time.time()
