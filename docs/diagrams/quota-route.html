@@ -61,7 +61,7 @@
     <div class="diagram-container">
       <svg viewBox="0 0 960 760" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="quota-route-title quota-route-desc">
         <title id="quota-route-title">How the quota hint is made</title>
-        <desc id="quota-route-desc">On each session start or prompt the plugin reads the quota of every subscription, classifies each pool by its pace, and when a state changes it injects a route per role that the session follows.</desc>
+        <desc id="quota-route-desc">On each session start or prompt the plugin reads the quota of every subscription and gives each pool a state: surplus, normal, economy, critical (Claude only), exhausted or unavailable. On session start or when a state changes it builds a route per role and puts it in context; otherwise it stays silent. The session takes the first option and moves to the next when delegate exits 3.</desc>
         <defs>
           <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
             <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
@@ -129,17 +129,21 @@
         <text x="280" y="640" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">delegate exit 3 → next option</text>
 
         <!-- Callout 1: the states -->
-        <text x="920" y="140" fill="#2d3142" font-size="14" font-style="italic" font-family="'Instrument Serif', serif" text-anchor="end">surplus: on pace for ≤60% of the week, 5h under 50%</text>
-        <text x="920" y="160" fill="#2d3142" font-size="14" font-style="italic" font-family="'Instrument Serif', serif" text-anchor="end">economy: on pace for ≥110% (Claude ≥100%), or 5h ≥80%</text>
-        <text x="920" y="180" fill="#2d3142" font-size="14" font-style="italic" font-family="'Instrument Serif', serif" text-anchor="end">exhausted: a window ≥98%, or a run hit the limit</text>
-        <text x="920" y="200" fill="#2d3142" font-size="14" font-style="italic" font-family="'Instrument Serif', serif" text-anchor="end">normal: everything in between</text>
-        <path d="M 684 196 Q 560 236 404 236" fill="none" stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="600" y="112" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">surplus: fresh reading, week on pace for ≤60%, 5h under 50%</text>
+        <text x="600" y="130" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">economy: week on pace ≥110% or used ≥85%, or 5h ≥80%</text>
+        <text x="600" y="148" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">&#160;&#160;&#160;&#160;(Claude: 100%, 75% and 70%)</text>
+        <text x="600" y="166" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">critical, Claude only: week ≥92% or 5h ≥90%</text>
+        <text x="600" y="184" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">exhausted: a window ≥98%, a vendor limit flag, or a failed run</text>
+        <text x="600" y="202" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">unavailable: CLI missing, signed out, or disabled</text>
+        <text x="600" y="220" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">normal: everything else</text>
+        <path d="M 592 166 Q 500 236 404 236" fill="none" stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
         <circle cx="404" cy="236" r="2" fill="#2d3142"/>
 
         <!-- Callout 2: what economy changes -->
-        <text x="920" y="452" fill="#2d3142" font-size="14" font-style="italic" font-family="'Instrument Serif', serif" text-anchor="end">Claude in economy: implement goes to Codex or Gemini,</text>
-        <text x="920" y="472" fill="#2d3142" font-size="14" font-style="italic" font-family="'Instrument Serif', serif" text-anchor="end">most headroom first; the Claude session is the last option</text>
-        <path d="M 684 466 Q 560 452 404 452" fill="none" stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="600" y="452" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">Claude in economy: implement goes to Codex or Gemini,</text>
+        <text x="600" y="472" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">most headroom first; the Claude session is the last option</text>
+        <text x="600" y="492" fill="#2d3142" font-size="12" font-family="'Geist', sans-serif">Claude in critical: no Claude fallback, the session stops</text>
+        <path d="M 592 458 Q 500 452 404 452" fill="none" stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
         <circle cx="404" cy="452" r="2" fill="#2d3142"/>
 
         <!-- Legend -->

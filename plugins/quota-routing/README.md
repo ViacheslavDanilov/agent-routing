@@ -18,9 +18,9 @@ The routing table in each project still decides the roles. The plugin only moves
 column, by the rules in `skills/quota-routing/SKILL.md`.
 
 Two flowcharts show the algorithm: how the hint is made
-([HTML](../../docs/diagrams/quota-route.html), [PNG](../../docs/diagrams/quota-route.png)) and
-what one `delegate` run does ([HTML](../../docs/diagrams/quota-delegate.html),
-[PNG](../../docs/diagrams/quota-delegate.png)).
+([HTML](https://github.com/ViacheslavDanilov/agent-routing/blob/main/docs/diagrams/quota-route.html), [PNG](https://github.com/ViacheslavDanilov/agent-routing/blob/main/docs/diagrams/quota-route.png)) and
+what one `delegate` run does ([HTML](https://github.com/ViacheslavDanilov/agent-routing/blob/main/docs/diagrams/quota-delegate.html),
+[PNG](https://github.com/ViacheslavDanilov/agent-routing/blob/main/docs/diagrams/quota-delegate.png)).
 
 ## Where the numbers come from
 
