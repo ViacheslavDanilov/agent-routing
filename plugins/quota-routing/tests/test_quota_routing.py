@@ -3,6 +3,7 @@
 The vendor CLIs are replaced by tests/fakes/{codex,agy}; nothing here spends real quota.
 """
 
+import importlib.util
 import io
 import json
 import shutil
@@ -41,6 +42,7 @@ class Isolated(unittest.TestCase):
         }
         self.env = mock.patch.dict(os.environ, env)
         self.env.start()
+        os.environ.pop("AGENT_QUOTA_HINT", None)
         for k in [k for k in os.environ if k.startswith("AGENT_QUOTA_FAKE_")]:
             del os.environ[k]
         self.cfg = policy.load_config()
@@ -498,6 +500,43 @@ class States(Isolated):
     def test_stale_reading_never_reads_as_surplus(self):
         self.assertEqual(self.state("codex", [self.window("7d", 1, 5 * DAY)], status="stale"), "normal")
 
+    def test_pool_state_reasons_have_plain_twins(self):
+        readings = [self.window("5h", 16, 3600), self.window("7d", 80, 1.75 * DAY)]
+        economy = self.reading("claude", readings)
+        surplus = self.reading("claude", [self.window("7d", 16, 1.75 * DAY)])
+        normal = self.reading("claude", [self.window("7d", 65, 1.75 * DAY)])
+        critical = self.reading("claude", [self.window("5h", 91, 3600)])
+        full = self.reading("claude", [self.window("5h", 98, 3600)])
+        flagged = dict(normal, flags={"limit_reached": True})
+        mark = {"claude": {"until": time.time() + 42 * 60, "source": "error", "reason": "limit at 100%"}}
+        stale = dict(normal, status="stale", reason="snapshot 42 min old")
+        unknown = self.reading("claude", [], status="unknown")
+        disabled = dict(self.cfg, disabled=["claude"])
+        cases = [
+            ("surplus", surplus, self.cfg, {}, "surplus", ["weekly use is behind pace"]),
+            ("normal", normal, self.cfg, {}, "normal", []),
+            ("economy", economy, self.cfg, {}, "economy", ["weekly use is ahead of pace"]),
+            ("critical", critical, self.cfg, {}, "critical", ["the orchestrator is close to its limit"]),
+            ("number", full, self.cfg, {}, "exhausted", ["a window is full"]),
+            ("flag", flagged, self.cfg, {}, "exhausted", ["vendor reports the limit reached"]),
+            ("mark", normal, self.cfg, mark, "exhausted", ["hit its limit, retry after the reset"]),
+            ("stale", stale, self.cfg, {}, "normal", ["stale"]),
+            ("unavailable", unknown, self.cfg, {}, "unavailable", ["unknown"]),
+            ("sensor percent", dict(unknown, reason="vendor reports 98% usage"), self.cfg, {},
+             "unavailable", ["vendor reports usage"]),
+            ("sensor text", dict(unknown, reason="signed out"), self.cfg, {}, "unavailable", ["signed out"]),
+            ("disabled", normal, disabled, {}, "unavailable", ["disabled in config"]),
+        ]
+        for label, reading, cfg, marks, expected_state, expected_reasons in cases:
+            with self.subTest(case=label):
+                state, reasons = policy.pool_state(reading, cfg, marks)
+                self.assertEqual(state, expected_state)
+                self.assertEqual([r.plain for r in reasons], expected_reasons)
+                for reason in reasons:
+                    self.assertIsInstance(reason, str)
+                    self.assertNotIn("%", reason.plain)
+                    self.assertNotRegex(reason.plain, r"\d+\s*min")
+
     def test_user_config_merges_over_defaults(self):
         Path(os.environ["AGENT_QUOTA_CONFIG"]).write_text(json.dumps(
             {"thresholds": {"surplus": {"weekly_projected": 10}}}))
@@ -586,7 +625,122 @@ class Routes(Isolated):
         self.assertIn("project table", r["implement"])
 
 
-# --- the hook ----------------------------------------------------------------------------------
+# --- the hint and hook -------------------------------------------------------------------------
+
+
+class Hint(Isolated):
+    def economy_snapshot(self):
+        readings = {
+            "claude": self.reading("claude", [self.window("5h", 16, 3600), self.window("7d", 80, 1.75 * DAY)]),
+            "codex": self.reading("codex", [self.window("5h", 8, 3600), self.window("7d", 16, 1.75 * DAY)]),
+            "agy-gemini": self.reading("agy-gemini", [self.window("5h", 20, 3600),
+                                                     self.window("7d", 65, 1.75 * DAY)]),
+            "agy-claude": dict(self.reading("agy-claude", [], status="unknown"), reason="pool not in agy usage"),
+        }
+        store.append_jsonl(store.state_dir() / "ledger.jsonl",
+                           {"pool": "codex", "task": "implement", "ok": True,
+                            "before": {"5h": 8}, "after": {"5h": 12}})
+        return self.cfg, readings, policy.states(readings, self.cfg, marks={})
+
+    def test_route_hint_has_states_and_routes_without_figures(self):
+        cfg, readings, st = self.economy_snapshot()
+        with mock.patch.object(cli, "_ledger_tail") as ledger:
+            note = cli.plan_text(cfg, readings, st)
+        ledger.assert_not_called()
+        self.assertNotIn("%", note)
+        self.assertNotIn("Typical 5h-window cost", note)
+        self.assertNotIn("5h", note)
+        self.assertNotIn("7d", note)
+        self.assertTrue(note.splitlines()[1].startswith("Follow the route below"))
+        for pool, (state, _) in st.items():
+            self.assertIn(f"{pool} {state.upper()}", note)
+        for kind, route in policy.route(st, cfg).items():
+            self.assertIn(f"- {kind}: {route}", note.splitlines())
+        self.assertIn("weekly use is ahead of pace", note)
+        self.assertTrue(note.splitlines()[-1].startswith("Rules:"))
+
+    def test_full_hint_matches_previous_output(self):
+        cfg, readings, st = self.economy_snapshot()
+        note = cli.plan_text(dict(cfg, hint="full"), readings, st)
+        self.assertIn("5h 16%, 7d 80%", note)
+        self.assertIn("weekly on pace for 107% by reset", note)
+        self.assertEqual(note.encode(), (
+            "Quota routing (orchestrator pool): claude ECONOMY (5h 16%, 7d 80%): weekly on pace for 107% by reset\n"
+            "Other pools: codex SURPLUS (5h 8%, 7d 16%): weekly on pace for 21% by reset · "
+            "agy-gemini NORMAL (5h 20%, 7d 65%) · agy-claude UNAVAILABLE: pool not in agy usage\n"
+            "Typical 5h-window cost of one run (ledger median): codex implement ~4%\n"
+            "Route now:\n"
+            "- implement: Codex `delegate codex implement BRIEF.md`, else Gemini `delegate agy implement BRIEF.md` "
+            "(gemini-4-neon-high), else the session (Claude)\n"
+            "- taste: crafter on Sonnet at high, not xhigh\n"
+            "- plan: planner on Opus at high, only for a structural change\n"
+            "- review: reviewer on Sonnet at high; on a high-risk path the project's Claude reviewer runs on Opus; "
+            "if it cannot, hold the merge\n"
+            "- bug_hunt: `delegate codex review --base <base>`, else `delegate agy review <diff> BRIEF.md`, "
+            "else /code-review in a fresh subagent\n"
+            "- second_opinion: `delegate agy review <diff> BRIEF.md`, else not run: record it as not run; "
+            "skip the pool whose worker wrote the change\n"
+            "- run: runner on Haiku\n"
+            "Rules: see the quota-routing skill. A `delegate` exit 3 means use the next option."
+        ).encode())
+
+    def test_hint_config_and_environment(self):
+        config = Path(os.environ["AGENT_QUOTA_CONFIG"])
+        self.assertEqual(self.cfg["hint"], "route")
+        config.write_text(json.dumps({"hint": "full"}))
+        self.assertEqual(policy.load_config()["hint"], "full")
+        with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": "route"}):
+            self.assertEqual(policy.load_config()["hint"], "route")
+        with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": "invalid"}):
+            self.assertEqual(policy.load_config()["hint"], "full")
+        config.write_text(json.dumps({"hint": "route"}))
+        with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": "full"}):
+            self.assertEqual(policy.load_config()["hint"], "full")
+
+    def test_plan_full_overrides_hint_and_leaves_json_unchanged(self):
+        cfg, readings, st = self.economy_snapshot()
+        with mock.patch.object(cli, "snapshot", return_value=(cfg, readings, st)):
+            default, full, as_json = io.StringIO(), io.StringIO(), io.StringIO()
+            with redirect_stdout(default):
+                self.assertEqual(cli.main(["plan"]), 0)
+            with redirect_stdout(full):
+                self.assertEqual(cli.main(["plan", "--full"]), 0)
+            with redirect_stdout(as_json):
+                self.assertEqual(cli.main(["plan", "--json", "--full"]), 0)
+        self.assertNotIn("%", default.getvalue())
+        self.assertIn("5h 16%", full.getvalue())
+        self.assertEqual(json.loads(as_json.getvalue()),
+                         {"states": {p: state for p, (state, _) in st.items()}, "route": policy.route(st, cfg)})
+
+    def test_eval_dry_run_prints_both_modes_without_calling_claude(self):
+        spec = importlib.util.spec_from_file_location("eval_hint", ROOT / "tests" / "eval_hint.py")
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "path", sys.path.copy()):
+            spec.loader.exec_module(module)
+        buf = io.StringIO()
+        with mock.patch.object(module.subprocess, "run") as run, redirect_stdout(buf):
+            self.assertEqual(module.main(["--dry-run"]), 0)
+        run.assert_not_called()
+        prompts = buf.getvalue().split("=== ")[1:]
+        route = [p for p in prompts if " | route | " in p.splitlines()[0]]
+        full = [p for p in prompts if " | full | " in p.splitlines()[0]]
+        self.assertEqual((len(route), len(full)), (8, 8))
+        self.assertTrue(all("%" not in p for p in route))
+        self.assertTrue(all("Typical 5h-window cost" in p for p in full))
+        self.assertTrue(all("Answer with exactly one word: session, codex, gemini, or stop." in p for p in prompts))
+
+
+class HintValues(Isolated):
+    def test_hint_values_are_case_insensitive_and_bad_ones_fall_back(self):
+        from quota_routing import policy
+        for raw, want in (("FULL", "full"), (" full ", "full"), ("banana", "route"), ("", "route")):
+            with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": raw}):
+                self.assertEqual(policy.load_config()["hint"], want, raw)
+        with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": "banana"}):
+            store.write_json(store.config_path(), {"hint": "Full"})
+            self.assertEqual(policy.load_config()["hint"], "full")
+            store.write_json(store.config_path(), {"hint": 7})
+            self.assertEqual(policy.load_config()["hint"], "route")
 
 
 class Costs(unittest.TestCase):
@@ -649,6 +803,19 @@ class Hook(Isolated):
         self.seed_cache(codex_used=99)
         changed = self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s1"})
         self.assertIn("Quota state changed", changed["hookSpecificOutput"]["additionalContext"])
+
+    def test_route_hook_is_quiet_when_only_usage_changes(self):
+        Path(os.environ["AGENT_QUOTA_CONFIG"]).write_text(json.dumps({"hint": "full"}))
+        self.seed_cache()
+        with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": "route"}):
+            first = self.run_hook({"hook_event_name": "SessionStart", "session_id": "route"})
+            ctx = first["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("codex SURPLUS", ctx)
+            self.assertNotIn("%", ctx)
+            self.seed_cache(codex_used=9)
+            self.assertIsNone(self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "route"}))
+        full = self.run_hook({"hook_event_name": "SessionStart", "session_id": "full"})
+        self.assertIn("codex SURPLUS (5h 1%, 7d 9%)", full["hookSpecificOutput"]["additionalContext"])
 
     def test_hook_survives_garbage(self):
         buf = io.StringIO()

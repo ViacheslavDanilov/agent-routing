@@ -55,47 +55,29 @@ orchestrator's own session. Write the project's choice into its copy of this tab
 
 ## Quota-aware routing: the `quota-routing` plugin
 
-The table above routes by kind of work, and its model column is the default. The
-`quota-routing` plugin in this repository (`plugins/quota-routing/`) moves that column by the
-live quota of three plans: Claude (the session), Codex and Antigravity. The roles, the review
-rules and the limits stay as the project writes them.
+The table above routes by kind of work, and its model column is the default for a `normal`
+quota state. The `quota-routing` plugin (`plugins/quota-routing/`) moves that column by the live
+quota of Claude (the session), Codex and Antigravity. It does not replace the roles, the review
+rules or the limits: the project writes those here, and the plugin only changes which model fills
+a role right now.
 
-- Each pool gets a state from its plan's own usage report: `surplus`, `normal`, `economy`,
-  `critical` (the orchestrator's pool only), `exhausted` or `unavailable`. A hook puts the
-  states and the route into the session when it starts, and again when a state changes.
-- **The orchestrator comes first.** When the Claude pool reaches `economy`, code with no taste
-  in it goes to Codex or Gemini through `delegate`, and the session keeps the dialog, the brief,
-  the check, the diff review and the commit. In `critical` the session does only that.
-- **Surplus is spent.** A pool well under pace raises effort and review depth instead of
-  resetting unused.
-- **Taste stays with Claude.** Visual, copy and UX work stays on a Claude model. Antigravity's
-  separate Claude pool is a small reserve for it when the main Claude plan is critical.
-- **A lapsed plan drops out by itself.** A CLI that is missing, signed out or unreadable makes
-  its pool `unavailable`, and the route takes the next option. Nothing in the project changes.
-- **Workers never commit.** `delegate` runs Codex in its sandbox (`workspace-write` for an
-  implementation, `read-only` for a plan or review; `.git` stays read-only, checked live), and
-  Antigravity with no shell, writes allowed only in the working tree, and none to `.git`,
-  agent rules, CI or secrets. The orchestrator runs the check, reads the diff and commits.
-- **High-risk paths keep their Claude review.** An external review adds to it and never
-  replaces it. If the Claude reviewer cannot run, the merge waits.
-- **Exit 3 means fall back.** A lens with no option left is recorded as not run, never quietly
-  redone by the model family that wrote the code.
+The session gets each pool's state and the route for each kind of work, not the usage figures:
+the code has already weighed them. Rules that hold whatever the quota says:
 
-The plugin's README has the install steps, the statusline snippet that gives it Claude's
-numbers, and what one job cost on each worker. Its skill has the full rules.
+- The orchestrator's pool comes first. When it runs hot, code with no taste in it goes to Codex
+  or Gemini through `delegate`, and the session keeps the dialog, the brief, the check, the diff
+  review and the commit.
+- Taste work (visual, copy, UX) stays on a Claude model.
+- Workers never commit. The orchestrator runs the check, reads the diff and commits.
+- High-risk paths keep their Claude review. An external review adds to it and never replaces it.
+  If the Claude reviewer cannot run, the merge waits.
+- Exit 3 from `delegate` means take the next option. A lens with no option left is recorded as
+  not run, never quietly redone by the model family that wrote the code.
 
-Pitfalls the plugin already handles, kept here so a project copy does not find them again:
+The plugin's README has the install steps, the statusline snippet, and what a job cost on each
+worker. Its skill has the full rules and the headless-run pitfalls (`delegate` handles them).
 
-- In a headless Antigravity run, an action that needs approval ends the run, and it still
-  exits 0. An action a deny rule matches is refused and the run goes on. Check the report and
-  the diff, not the exit code. Codex can also exit 0 after an error.
-- Antigravity's `toolPermission: strict` ignores allow rules. Use it only for a review with
-  everything inlined; an implementation needs allow rules for the working tree.
-- An allowed shell command can still write (`git log --output=<file>`). Give the Antigravity
-  worker no shell at all; the orchestrator runs every command.
-- The Antigravity CLI loads `.agents/skills/` on its own and may follow a skill into a denied
-  command. `delegate` disables slash commands and the prompt forbids skills.
-- Name the model in every call: a CLI's default may sit on another pool.
+Name the model in every call to a worker: a CLI's default may sit on another pool.
 
 ## Where skills live
 

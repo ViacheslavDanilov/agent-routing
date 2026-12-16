@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import copy
 import math
+import os
+import re
 import time
 
 from . import store
@@ -27,6 +29,7 @@ DEFAULTS = {
     "max_age_minutes": 30,
     "refresh_minutes": 5,
     "orchestrator": "claude",
+    "hint": "route",
     "disabled": [],
     "pace_min_elapsed": 0.25,
     "thresholds": {
@@ -59,7 +62,37 @@ def _merge(base, extra):
 
 def load_config():
     user = store.read_json(store.config_path())
-    return _merge(DEFAULTS, user if isinstance(user, dict) else {})
+    cfg = _merge(DEFAULTS, user if isinstance(user, dict) else {})
+    for hint in (os.environ.get("AGENT_QUOTA_HINT"), cfg.get("hint")):
+        hint = hint.strip().lower() if isinstance(hint, str) else None
+        if hint in ("route", "full"):
+            cfg["hint"] = hint
+            break
+    else:
+        cfg["hint"] = DEFAULTS["hint"]
+    return cfg
+
+
+class Reason(str):
+    """Keep the original reason for status and a plain version for the route hint."""
+
+    def __new__(cls, text, plain=None):
+        reason = super().__new__(cls, text)
+        reason.plain = text if plain is None else plain
+        return reason
+
+
+def _plain_reason(text):
+    if "%" in text:
+        text = re.sub(r"(?:[<>~+-]?(?:\d+(?:[.,]\d+)*|[.,]\d+)\s*)?%", "", text)
+        text = " ".join(text.split())
+    # Sensor errors can include usage figures or timestamps in several formats.
+    return "" if any(c.isdigit() for c in text) else text
+
+
+def _sensor_reason(reading, fallback):
+    text = reading.get("reason") or fallback
+    return Reason(text, _plain_reason(text) or fallback)
 
 
 def projected(window, now, floor):
@@ -98,19 +131,20 @@ def pool_state(reading, cfg, marks, now=None):
     now = time.time() if now is None else now
     pool = reading["pool"]
     if pool in cfg.get("disabled", []):
-        return "unavailable", ["disabled in config"]
+        return "unavailable", [Reason("disabled in config")]
     mark = marks.get(pool)
     if mark and _cleared_by_reading(mark, reading, cfg):
         mark = None
     if mark:
         mins = int((mark["until"] - now) / 60)
-        return "exhausted", [f"hit its limit ({mark.get('reason', '?')}), retry in {mins} min"]
+        return "exhausted", [Reason(f"hit its limit ({mark.get('reason', '?')}), retry in {mins} min",
+                                    "hit its limit, retry after the reset")]
     status = reading.get("status")
     if status in ("missing", "unknown"):
-        return "unavailable", [reading.get("reason") or status]
+        return "unavailable", [_sensor_reason(reading, status)]
     flags = reading.get("flags") or {}
     if flags.get("ordinary_usage_allowed") is False or flags.get("limit_reached") or flags.get("spend_control_reached"):
-        return "exhausted", ["vendor reports the limit reached"]
+        return "exhausted", [Reason("vendor reports the limit reached")]
 
     t = cfg["thresholds"]
     is_orch = pool == cfg.get("orchestrator")
@@ -120,23 +154,24 @@ def pool_state(reading, cfg, marks, now=None):
     week = next((w for w in reading["windows"] if w["name"] == "7d"), None)
     reasons = []
     if status == "stale":
-        reasons.append(reading.get("reason") or "stale")
+        reasons.append(_sensor_reason(reading, "stale"))
 
     used_max = max((w["used"] for w in reading["windows"]), default=0)
     if used_max >= t["exhausted_used"]:
-        return "exhausted", reasons + [f"a window is at {used_max:.0f}%"]
+        return "exhausted", reasons + [Reason(f"a window is at {used_max:.0f}%", "a window is full")]
 
     if is_orch:
         crit = t["orchestrator_critical"]
         if (week and week["used"] >= crit["weekly_used"]) or (five and five["used"] >= crit["five_hour_used"]):
-            return "critical", reasons + ["the orchestrator is close to its limit"]
+            return "critical", reasons + [Reason("the orchestrator is close to its limit")]
 
     proj = projected(week, now, floor) if week else None
     if (five and five["used"] >= econ["five_hour_used"]) or (week and week["used"] >= econ["weekly_used"]) or (
         proj is not None and proj >= econ["weekly_projected"]
     ):
         if proj is not None and proj >= econ["weekly_projected"]:
-            reasons.append(f"weekly on pace for {proj:.0f}% by reset")
+            reasons.append(Reason(f"weekly on pace for {proj:.0f}% by reset",
+                                  "weekly use is ahead of pace"))
         return "economy", reasons
 
     sur = t["surplus"]
@@ -146,7 +181,8 @@ def pool_state(reading, cfg, marks, now=None):
         and proj <= sur["weekly_projected"]
         and (five is None or five["used"] < sur["five_hour_used"])
     ):
-        return "surplus", reasons + [f"weekly on pace for {proj:.0f}% by reset"]
+        return "surplus", reasons + [Reason(f"weekly on pace for {proj:.0f}% by reset",
+                                            "weekly use is behind pace")]
     return "normal", reasons
 
 
@@ -242,15 +278,15 @@ def route(st, cfg):
     return r
 
 
-def summary_line(pool, state, reasons, reading):
-    parts = []
-    for w in reading.get("windows", []):
-        parts.append(f"{w['name']} {w['used']:.0f}%")
-    nums = ", ".join(parts)
-    why = "; ".join(reasons)
+def summary_line(pool, state, reasons, reading, *, full=True):
     text = f"{pool} {state.upper()}"
-    if nums:
-        text += f" ({nums})"
+    if full:
+        nums = ", ".join(f"{w['name']} {w['used']:.0f}%" for w in reading.get("windows", []))
+        if nums:
+            text += f" ({nums})"
+    else:
+        reasons = filter(None, (r.plain if isinstance(r, Reason) else _plain_reason(r) for r in reasons))
+    why = "; ".join(reasons)
     if why:
         text += f": {why}"
     return text

@@ -13,12 +13,17 @@ model column, and only within the rules below.
 ## Read the state
 
 The plugin's hook adds a "Quota routing" note when a session starts and again when a pool's
-state changes. For a fresh view, run:
+state changes. The note holds each pool's state and the route for each kind of work, not the
+usage figures: the code has already weighed them. Follow the route. Do not work out your own
+from percentages, and do not read a missing figure as a reason to spend more. For a fresh view,
+run:
 
 ```bash
 agent-quota plan --refresh     # states and the route for each kind of work
-agent-quota status             # the numbers: used %, pace to reset, reset times
 ```
+
+`agent-quota status` prints the numbers (used %, pace to reset, reset times). Those are for the
+owner. Run it only when the owner asks, and never use it to overrule the route.
 
 Pools: `claude` (the orchestrator's own plan), `codex` (ChatGPT plan), `agy-gemini` and
 `agy-claude` (two separate pools of the Antigravity plan; `agy-claude` serves Claude Sonnet and
@@ -115,8 +120,8 @@ delegate agy review diff.patch BRIEF.md [--focus "payments"]    # files inlined,
 - Codex's sandbox keeps `.git` read-only and the home folder closed, so it cannot commit. It can
   still write the system temp folder.
 - Each run is logged to `~/.cache/agent-quota/ledger.jsonl` with the quota before and after.
-  The note shows the median 5h-window cost of one run of each kind, from runs that ran alone
-  on their pool. Use it to size a batch before spending a `surplus`: the 5h window fills long
+  `agent-quota plan --full` shows the median 5h-window cost of one run of each kind, from runs
+  that ran alone on their pool (the default note leaves it out). Use it to size a batch before spending a `surplus`: the 5h window fills long
   before the week. Parallel runs on one pool may cost less than the sum.
 - `agent-quota clear <pool>` forgets an `exhausted` mark once you know the pool is back.
 - `delegate --version` and `agent-quota --version` print the installed version. A session keeps

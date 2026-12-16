@@ -87,6 +87,17 @@ delegate agy review BRIEF.md --base main          # or: delegate agy review diff
 The session reads the route from the hook's note and follows the skill. You can ask it "what
 does the quota say?" at any time.
 
+## What the session sees
+
+The hook defaults to `route` mode. It shows each pool's state, a short reason when available,
+and which worker to use for each kind of work. The session gets the recommendation so it can
+follow the route without interpreting usage figures. Use `agent-quota status` for the figures.
+
+Set `"hint": "full"` in the config to include window usage, numeric reasons and ledger costs
+when available. `AGENT_QUOTA_HINT=route` or `AGENT_QUOTA_HINT=full` overrides the config. Values are case-insensitive; anything else falls back to `route`.
+`agent-quota plan` uses the same mode, and `agent-quota plan --full` shows the full note for
+a single call.
+
 ## Configure
 
 Optional, `~/.config/agent-quota/config.json`; anything left out keeps the default in
@@ -94,6 +105,7 @@ Optional, `~/.config/agent-quota/config.json`; anything left out keeps the defau
 
 ```json
 {
+  "hint": "route",
   "disabled": ["codex"],
   "thresholds": { "orchestrator_economy": { "weekly_projected": 90 } },
   "models": { "agy_implement": "gemini-4-neon-xhigh" }
