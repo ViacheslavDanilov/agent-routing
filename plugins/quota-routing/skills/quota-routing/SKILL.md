@@ -13,12 +13,17 @@ model column, and only within the rules below.
 ## Read the state
 
 The plugin's hook adds a "Quota routing" note when a session starts and again when a pool's
-state changes. For a fresh view, run:
+state changes. The note holds each pool's state and the route for each kind of work, not the
+usage figures: the code has already weighed them. Follow the route. Do not work out your own
+from percentages, and do not read a missing figure as a reason to spend more. For a fresh view,
+run:
 
 ```bash
 agent-quota plan --refresh     # states and the route for each kind of work
-agent-quota status             # the numbers: used %, pace to reset, reset times
 ```
+
+`agent-quota status` prints the numbers (used %, pace to reset, reset times). Those are for the
+owner. Run it only when the owner asks, and never use it to overrule the route.
 
 Pools: `claude` (the orchestrator's own plan), `codex` (ChatGPT plan), `agy-gemini` and
 `agy-claude` (two separate pools of the Antigravity plan; `agy-claude` serves Claude Sonnet and

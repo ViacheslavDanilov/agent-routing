@@ -1,7 +1,7 @@
 """agent-quota: one view of every subscription's quota, and the route that follows from it.
 
     agent-quota status [--refresh] [--json]   each pool's windows and state
-    agent-quota plan   [--refresh] [--json]   states plus the worker for each kind of work
+    agent-quota plan   [--refresh] [--json] [--full]   states plus the worker for each kind of work
     agent-quota refresh                       read Codex and Antigravity now, cache the result
     agent-quota record-claude                 statusline stdin -> Claude snapshot (see README)
     agent-quota hook                          SessionStart / UserPromptSubmit hook
@@ -80,22 +80,26 @@ def _ledger_tail(limit=400):
     return out
 
 
-def plan_text(cfg, readings, st, compact=False):
+def plan_text(cfg, readings, st, compact=False, *, hint=None):
     r = policy.route(st, cfg)
     orch = cfg["orchestrator"]
+    full = (hint or cfg.get("hint")) == "full"
     lines = []
-    head = policy.summary_line(orch, *st[orch], readings[orch])
+    head = policy.summary_line(orch, *st[orch], readings[orch], full=full)
     others = " · ".join(
-        policy.summary_line(p, *st[p], readings[p]) for p in readings if p != orch
+        policy.summary_line(p, *st[p], readings[p], full=full) for p in readings if p != orch
     )
     lines.append(f"Quota routing (orchestrator pool): {head}")
+    if not full:
+        lines.append("Follow the route below without recalculating it from usage figures.")
     lines.append(f"Other pools: {others}")
-    try:
-        costs = policy.cost_line(policy.run_costs(_ledger_tail()))
-    except Exception:  # an optional line: a corrupt ledger never costs the note
-        costs = None
-    if costs:
-        lines.append(costs)
+    if full:
+        try:
+            costs = policy.cost_line(policy.run_costs(_ledger_tail()))
+        except Exception:  # an optional line: a corrupt ledger never costs the note
+            costs = None
+        if costs:
+            lines.append(costs)
     lines.append("Route now:")
     for kind in ("implement", "taste", "plan", "review", "bug_hunt", "second_opinion", "run"):
         lines.append(f"- {kind}: {r[kind]}")
@@ -109,7 +113,7 @@ def cmd_plan(args):
     if args.json:
         print(json.dumps({"states": {p: st[p][0] for p in st}, "route": policy.route(st, cfg)}, indent=1))
     else:
-        print(plan_text(cfg, readings, st))
+        print(plan_text(cfg, readings, st, hint="full" if args.full else None))
     return 0
 
 
@@ -195,6 +199,7 @@ def main(argv=None):
     pl = sub.add_parser("plan")
     pl.add_argument("--refresh", action="store_true")
     pl.add_argument("--json", action="store_true")
+    pl.add_argument("--full", action="store_true", help="include usage figures and ledger costs")
     pl.set_defaults(fn=cmd_plan)
     sub.add_parser("refresh").set_defaults(fn=cmd_refresh)
     sub.add_parser("record-claude").set_defaults(fn=cmd_record_claude)
