@@ -1,6 +1,6 @@
 {
   "name": "quota-routing",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Quota-aware routing across Claude Code, Codex and Antigravity subscriptions: reads each plan's own usage report, tells the session which worker to use now, and runs Codex or Antigravity jobs headless with exit 3 as the fallback signal.",
   "author": { "name": "Viacheslav Danilov" },
   "repository": "https://github.com/ViacheslavDanilov/agent-routing",

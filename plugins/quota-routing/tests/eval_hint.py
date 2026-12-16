@@ -97,9 +97,9 @@ def _report(results, modes):
     for name, expected, answers in results:
         rows.append((name, expected, ", ".join(answers.get("route", [])) or "-",
                      ", ".join(answers.get("full", [])) or "-"))
-    widths = [max(map(len, column)) for column in zip(*rows)]
+    widths = [max(map(len, column)) for column in zip(*rows)]  # noqa: B905 (strict= needs 3.10)
     for row in rows:
-        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())  # noqa: B905
     for mode in modes:
         trials = [(expected, answer) for _, expected, answers in results for answer in answers[mode]]
         correct = sum(expected == answer for expected, answer in trials)
