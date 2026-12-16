@@ -94,7 +94,7 @@ and which worker to use for each kind of work. The session gets the recommendati
 follow the route without interpreting usage figures. Use `agent-quota status` for the figures.
 
 Set `"hint": "full"` in the config to include window usage, numeric reasons and ledger costs
-when available. `AGENT_QUOTA_HINT=route` or `AGENT_QUOTA_HINT=full` overrides the config.
+when available. `AGENT_QUOTA_HINT=route` or `AGENT_QUOTA_HINT=full` overrides the config. Values are case-insensitive; anything else falls back to `route`.
 `agent-quota plan` uses the same mode, and `agent-quota plan --full` shows the full note for
 a single call.
 

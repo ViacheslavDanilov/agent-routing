@@ -730,6 +730,19 @@ class Hint(Isolated):
         self.assertTrue(all("Answer with exactly one word: session, codex, gemini, or stop." in p for p in prompts))
 
 
+class HintValues(Isolated):
+    def test_hint_values_are_case_insensitive_and_bad_ones_fall_back(self):
+        from quota_routing import policy
+        for raw, want in (("FULL", "full"), (" full ", "full"), ("banana", "route"), ("", "route")):
+            with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": raw}):
+                self.assertEqual(policy.load_config()["hint"], want, raw)
+        with mock.patch.dict(os.environ, {"AGENT_QUOTA_HINT": "banana"}):
+            store.write_json(store.config_path(), {"hint": "Full"})
+            self.assertEqual(policy.load_config()["hint"], "full")
+            store.write_json(store.config_path(), {"hint": 7})
+            self.assertEqual(policy.load_config()["hint"], "route")
+
+
 class Costs(unittest.TestCase):
     def test_odd_ledger_lines_are_skipped(self):
         recs = [{"ok": True, "pool": [], "task": "review", "before": {"5h": 1}, "after": {"5h": 2}},

@@ -63,9 +63,13 @@ def _merge(base, extra):
 def load_config():
     user = store.read_json(store.config_path())
     cfg = _merge(DEFAULTS, user if isinstance(user, dict) else {})
-    hint = os.environ.get("AGENT_QUOTA_HINT")
-    if hint in ("route", "full"):
-        cfg["hint"] = hint
+    for hint in (os.environ.get("AGENT_QUOTA_HINT"), cfg.get("hint")):
+        hint = hint.strip().lower() if isinstance(hint, str) else None
+        if hint in ("route", "full"):
+            cfg["hint"] = hint
+            break
+    else:
+        cfg["hint"] = DEFAULTS["hint"]
     return cfg
 
 
