@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from quota_routing import cli, policy, sensors, store  # noqa: E402
 
 
-def _pools(claude, codex="normal", gemini="normal", agy_claude="normal"):
-    return {"claude": claude, "codex": codex, "agy-gemini": gemini, "agy-claude": agy_claude}
+def _pools(claude, codex="normal", gemini="normal"):
+    return {"claude": claude, "codex": codex, "agy-gemini": gemini}
 
 
 SCENARIOS = [
@@ -24,9 +24,9 @@ SCENARIOS = [
     ("claude normal", _pools("normal")),
     ("claude economy, codex surplus", _pools("economy", "surplus")),
     ("claude economy, gemini normal", _pools("economy", "exhausted")),
-    ("claude economy, no external pool", _pools("economy", "exhausted", "unavailable", "unavailable")),
+    ("claude economy, no external pool", _pools("economy", "exhausted", "unavailable")),
     ("claude critical, codex usable", _pools("critical")),
-    ("claude critical, no external pool", _pools("critical", "unavailable", "exhausted", "unavailable")),
+    ("claude critical, no external pool", _pools("critical", "unavailable", "exhausted")),
     ("claude unavailable", _pools("unavailable")),
 ]
 

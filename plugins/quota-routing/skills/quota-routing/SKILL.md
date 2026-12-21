@@ -25,9 +25,9 @@ agent-quota plan --refresh     # states and the route for each kind of work
 `agent-quota status` prints the numbers (used %, pace to reset, reset times). Those are for the
 owner. Run it only when the owner asks, and never use it to overrule the route.
 
-Pools: `claude` (the orchestrator's own plan), `codex` (ChatGPT plan), `agy-gemini` and
-`agy-claude` (two separate pools of the Antigravity plan; `agy-claude` serves Claude Sonnet and
-Opus on Google's quota and is small, so it is a reserve, not a workhorse).
+Pools: `claude` (the orchestrator's own plan), `codex` (ChatGPT plan) and `agy-gemini` (the Gemini
+part of the Antigravity plan). Each plan runs only its own vendor's models: Claude in Claude Code,
+GPT in Codex, Gemini in Antigravity. Never run a Claude or GPT model through Antigravity.
 
 | State         | Meaning                                       | What to do                                          |
 | ------------- | --------------------------------------------- | --------------------------------------------------- |
@@ -49,9 +49,7 @@ Opus on Google's quota and is small, so it is a reserve, not a workhorse).
    `codex` or `agy-gemini` is `surplus`, run their review lens on every pass, not only on risky
    ones. Quota that resets unused is lost.
 3. **Taste stays with Claude.** Visual, copy and UX work stays on a Claude model: the crafter in
-   `normal`, `surplus` and `economy`; in `critical`, Claude Sonnet through Antigravity
-   (`delegate agy implement BRIEF.md --model claude-sonnet-5-5-high`) if `agy-claude` is usable,
-   otherwise pause it and tell the owner.
+   `normal`, `surplus` and `economy`; in `critical`, pause it and tell the owner.
 4. **A delegated job needs a brief and a check.** Write `BRIEF.md` first: the files, the
    acceptance criteria, the check command and its expected output. After the job, the session
    runs the check itself, reads the whole diff, and commits. A worker never commits or pushes.

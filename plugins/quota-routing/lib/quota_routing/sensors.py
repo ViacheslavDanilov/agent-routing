@@ -28,11 +28,12 @@ from . import store
 
 FIVE_HOURS = 5 * 3600
 SEVEN_DAYS = 7 * 86400
-POOLS = ("claude", "codex", "agy-gemini", "agy-claude")
+POOLS = ("claude", "codex", "agy-gemini")
 CLAUDE_RESET_TOLERANCE = 600
 
 # agy pool names, as `agy usage --json` reports them.
-AGY_GROUPS = {"Gemini Models": "agy-gemini", "Claude and GPT models": "agy-claude"}
+# Only the Gemini group is read: Claude and GPT models are never run through Antigravity.
+AGY_GROUPS = {"Gemini Models": "agy-gemini"}
 
 
 def _reading(pool, status, *, windows=None, reason=None, flags=None, observed_at=None):
@@ -385,7 +386,7 @@ def parse_agy(data, now=None):
 
 
 def read_agy(timeout=30, now=None):
-    pools = ("agy-gemini", "agy-claude")
+    pools = ("agy-gemini",)
     if shutil.which("agy") is None:
         return {p: _reading(p, "missing", reason="agy CLI not installed") for p in pools}
     try:

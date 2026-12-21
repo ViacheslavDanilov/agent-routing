@@ -71,9 +71,9 @@ class ParseAgy(Isolated):
         data = json.loads((FIX / "agy_usage.json").read_text())
         now = 1797200000  # 2026-12-13, before every reset in the fixture
         out = sensors.parse_agy(data, now)
-        self.assertEqual(set(out), {"agy-gemini", "agy-claude"})
-        week = {w["name"]: w for w in out["agy-claude"]["windows"]}["7d"]
-        self.assertAlmostEqual(week["used"], 4.3, delta=0.5)
+        self.assertEqual(set(out), {"agy-gemini"})
+        week = {w["name"]: w for w in out["agy-gemini"]["windows"]}["7d"]
+        self.assertAlmostEqual(week["used"], 1.6, delta=0.5)
         self.assertEqual(week["length"], sensors.SEVEN_DAYS)
 
     def test_missing_reset_on_a_used_bucket_is_unknown(self):
@@ -552,9 +552,8 @@ class States(Isolated):
 
 
 class Routes(Isolated):
-    def st(self, claude, codex="normal", gemini="normal", agy_claude="normal"):
-        return {"claude": (claude, []), "codex": (codex, []), "agy-gemini": (gemini, []),
-                "agy-claude": (agy_claude, [])}
+    def st(self, claude, codex="normal", gemini="normal"):
+        return {"claude": (claude, []), "codex": (codex, []), "agy-gemini": (gemini, [])}
 
     def test_economy_sends_implementation_to_the_pool_with_most_headroom(self):
         r = policy.route(self.st("economy", codex="normal", gemini="surplus"), self.cfg)
@@ -577,10 +576,8 @@ class Routes(Isolated):
         r = policy.route(self.st("surplus"), self.cfg)
         self.assertIn("xhigh", r["review"])
 
-    def test_critical_uses_the_claude_reserve_for_taste(self):
+    def test_critical_pauses_taste(self):
         r = policy.route(self.st("critical"), self.cfg)
-        self.assertIn("claude-sonnet", r["taste"])
-        r = policy.route(self.st("critical", agy_claude="exhausted"), self.cfg)
         self.assertIn("pause", r["taste"])
 
     def test_critical_without_codex_plans_and_reviews_elsewhere(self):
@@ -635,7 +632,6 @@ class Hint(Isolated):
             "codex": self.reading("codex", [self.window("5h", 8, 3600), self.window("7d", 16, 1.75 * DAY)]),
             "agy-gemini": self.reading("agy-gemini", [self.window("5h", 20, 3600),
                                                      self.window("7d", 65, 1.75 * DAY)]),
-            "agy-claude": dict(self.reading("agy-claude", [], status="unknown"), reason="pool not in agy usage"),
         }
         store.append_jsonl(store.state_dir() / "ledger.jsonl",
                            {"pool": "codex", "task": "implement", "ok": True,
@@ -667,7 +663,7 @@ class Hint(Isolated):
         self.assertEqual(note.encode(), (
             "Quota routing (orchestrator pool): claude ECONOMY (5h 16%, 7d 80%): weekly on pace for 107% by reset\n"
             "Other pools: codex SURPLUS (5h 8%, 7d 16%): weekly on pace for 21% by reset · "
-            "agy-gemini NORMAL (5h 20%, 7d 65%) · agy-claude UNAVAILABLE: pool not in agy usage\n"
+            "agy-gemini NORMAL (5h 20%, 7d 65%)\n"
             "Typical 5h-window cost of one run (ledger median): codex implement ~4%\n"
             "Route now:\n"
             "- implement: Codex `delegate codex implement BRIEF.md`, else Gemini `delegate agy implement BRIEF.md` "
@@ -1495,13 +1491,19 @@ class Delegate(Isolated):
         self.assertIn("denied", err)
         self.assertNotIn("agy-gemini", store.active_marks())
 
-    def test_agy_quota_error_marks_the_right_pool(self):
+    def test_agy_quota_error_marks_the_pool(self):
         os.environ["AGENT_QUOTA_FAKE_AGY_RUN"] = "quota"
-        code, _, _ = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo),
-                                       "--model", "claude-sonnet-5-5-high")
+        code, _, _ = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo))
         self.assertEqual(code, 3)
-        self.assertIn("agy-claude", store.active_marks())
-        self.assertNotIn("agy-gemini", store.active_marks())
+        self.assertIn("agy-gemini", store.active_marks())
+
+    def test_agy_refuses_other_vendors_models(self):
+        for model in ("claude-sonnet-5-5-high", "gpt-6.2-sol"):
+            code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo),
+                                             "--model", model)
+            self.assertNotIn(code, (0, 3))
+            self.assertIn("Gemini models only", err)
+        self.assertEqual(self.calls("--output-format"), [])
 
     def test_agy_review_inlines_files_and_allows_no_tools(self):
         diff = self.dir / "diff.patch"
