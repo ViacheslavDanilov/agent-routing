@@ -781,7 +781,9 @@ def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
     if not model.startswith("gemini-"):
-        raise SystemExit(f"delegate: Antigravity runs Gemini models only, not {model}")
+        # Exit 3, not a usage error: an old config may still name such a model, and the route's
+        # next option has to stay reachable.
+        raise Unavailable(f"Antigravity runs Gemini models only, not {model}")
     pool = "agy-gemini"
     workdir, allow, tree_before = None, (), None
     review_prompt = _review_prompt(args) if args.task == "review" else None

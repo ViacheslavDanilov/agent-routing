@@ -1501,7 +1501,7 @@ class Delegate(Isolated):
         for model in ("claude-sonnet-5-5-high", "gpt-6.2-sol"):
             code, _, err = self.run_delegate("agy", "implement", str(self.brief), "--dir", str(self.repo),
                                              "--model", model)
-            self.assertNotIn(code, (0, 3))
+            self.assertEqual(code, 3)
             self.assertIn("Gemini models only", err)
         self.assertEqual(self.calls("--output-format"), [])
 
