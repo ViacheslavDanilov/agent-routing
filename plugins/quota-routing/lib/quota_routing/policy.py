@@ -45,7 +45,6 @@ DEFAULTS = {
         "codex_effort": "high",
         "agy_implement": "gemini-4-neon-high",
         "agy_review": "gemini-4-neon-xhigh",
-        "agy_taste": "claude-sonnet-5-5-high",
     },
 }
 
@@ -227,7 +226,6 @@ def route(st, cfg):
     }
     impl = _external_order(st, ["codex", "agy-gemini"])
     lenses = _external_order(st, ["codex", "agy-gemini"])
-    taste_reserve = st["agy-claude"][0] in USABLE
     claude_can_run = orch not in ("exhausted",)
 
     r = {}
@@ -249,11 +247,7 @@ def route(st, cfg):
     else:  # critical or exhausted
         stop = "stop and tell the owner: no pool can do it"
         r["implement"] = _chain([impl_cmd[p] for p in impl], stop)
-        r["taste"] = (
-            f"Claude via Antigravity `delegate agy implement BRIEF.md --model {m['agy_taste']}` (small pool)"
-            if taste_reserve
-            else "pause taste work and tell the owner"
-        )
+        r["taste"] = "pause taste work and tell the owner"
         plan_opts = ["Codex read-only `delegate codex plan BRIEF.md --effort xhigh`"] if "codex" in impl else []
         r["plan"] = _chain(plan_opts, "planner on Opus at high" if claude_can_run else stop)
         review_opts = [REVIEW_CMD[p] for p in lenses]

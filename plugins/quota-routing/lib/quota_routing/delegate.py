@@ -73,10 +73,6 @@ def _say(msg):
     print(f"delegate: {msg}", file=sys.stderr)
 
 
-def _pool_for_model(model):
-    return "agy-claude" if model.startswith(("claude-", "gpt-")) else "agy-gemini"
-
-
 def _read_pool(pool):
     if pool == "codex":
         return sensors.read_codex()
@@ -784,7 +780,11 @@ def _review_prompt(args):
 def agy(args, cfg):
     m = cfg["models"]
     model = args.model or (m["agy_implement"] if args.task == "implement" else m["agy_review"])
-    pool = _pool_for_model(model)
+    if not model.startswith("gemini-"):
+        # Exit 3, not a usage error: an old config may still name such a model, and the route's
+        # next option has to stay reachable.
+        raise Unavailable(f"Antigravity runs Gemini models only, not {model}")
+    pool = "agy-gemini"
     workdir, allow, tree_before = None, (), None
     review_prompt = _review_prompt(args) if args.task == "review" else None
     if args.task == "implement":

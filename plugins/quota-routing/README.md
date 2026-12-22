@@ -1,8 +1,7 @@
 # quota-routing
 
 A Claude Code plugin that routes work by the live quota of three subscriptions: Claude (the
-session itself), Codex (ChatGPT plan) and Antigravity (Google plan, with a Gemini pool and a
-separate Claude pool). It keeps the orchestrator alive when the Claude plan runs hot, and spends
+session itself), Codex (ChatGPT plan) and Antigravity (Google plan, Gemini models only). It keeps the orchestrator alive when the Claude plan runs hot, and spends
 the other plans when they have headroom.
 
 It has three parts:
@@ -28,7 +27,6 @@ Their HTML sources sit next to the images in `docs/diagrams/`.
 | `claude`     | the statusline's `rate_limits`, saved to a file by the snippet | no          |
 | `codex`      | `codex app-server`, JSON-RPC `account/rateLimits/read`         | no          |
 | `agy-gemini` | `agy usage --json`, "Gemini Models"                            | no          |
-| `agy-claude` | `agy usage --json`, "Claude and GPT models"                    | no          |
 
 Only official CLIs run, with their own logins. No token is read or reused, and no proxy is
 involved. A reading that cannot be trusted (signed out, lapsed plan, format change, timeout) is
@@ -118,7 +116,6 @@ Optional, `~/.config/agent-quota/config.json`; anything left out keeps the defau
 | ---------------------------- | ---- | ----------------------------- |
 | Codex, `gpt-6.1-sol`, medium | 33 s | under 1% of 5h, 0% of week    |
 | Gemini 4 Neon high (agy)     | 26 s | about 1% of 5h and of week    |
-| Claude Sonnet 5.5 via agy    | 14 s | 9% of 5h, 4% of week: reserve |
 
 Every `delegate` run appends the quota before and after to `~/.cache/agent-quota/ledger.jsonl`.
 

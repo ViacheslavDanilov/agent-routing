@@ -95,7 +95,9 @@ def plan_text(cfg, readings, st, compact=False, *, hint=None):
     lines.append(f"Other pools: {others}")
     if full:
         try:
-            costs = policy.cost_line(policy.run_costs(_ledger_tail()))
+            # The ledger keeps runs of pools that no longer exist.
+            records = [r for r in _ledger_tail() if not isinstance(r, dict) or r.get("pool") in sensors.POOLS]
+            costs = policy.cost_line(policy.run_costs(records))
         except Exception:  # an optional line: a corrupt ledger never costs the note
             costs = None
         if costs:
